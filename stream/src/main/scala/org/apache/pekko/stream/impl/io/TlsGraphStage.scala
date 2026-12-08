@@ -141,7 +141,7 @@ import pekko.util.ByteString
           finishTerminalAlert(undelivered = true)
         } else if (timerKey == UserInputBatchTimer && (stateBits & UserInputBatchPendingFlag) != 0) {
           stateBits &= ~UserInputBatchPendingFlag
-          runPump()
+          runPump(batchTimerElapsed = true)
         }
 
       private def allocateBuffers(session: SSLSession): Unit = {
@@ -179,13 +179,13 @@ import pekko.util.ByteString
         maxUserOutBufferSize = applicationBatchSize
       }
 
-      private def runPump(): Unit =
+      private def runPump(batchTimerElapsed: Boolean = false): Unit =
         if ((stateBits & (StageClosedFlag | StageCompletionPendingFlag)) == 0 &&
           (stateBits & InitialPumpEnabledFlag) != 0) {
           pump()
           if ((stateBits & (StageClosedFlag | StageCompletionPendingFlag)) == 0) {
             pullInputs()
-            schedulePendingTransportFlush()
+            flushOrSchedulePendingTransport(batchTimerElapsed)
           }
         }
 
@@ -196,6 +196,13 @@ import pekko.util.ByteString
             runPhase()
         } catch {
           case NonFatal(ex) => failTls(ex)
+        }
+
+        // An unwrap retry may put bytes back immediately. Return the scratch only after the pump yields.
+        val unread = transportUnreadBuffer
+        if ((unread ne null) && !unread.hasRemaining) {
+          transportUnreadBuffer = null
+          releaseTransportBuffer(unread)
         }
 
         if (phaseCompleted)
@@ -796,14 +803,19 @@ import pekko.util.ByteString
           }
         }
 
-      private def schedulePendingTransportFlush(): Unit =
+      private def flushOrSchedulePendingTransport(batchTimerElapsed: Boolean): Unit =
         if ((stateBits & TransportFlushPendingFlag) != 0) {
           if (transportOutput.isClosed) {
             stateBits &= ~TransportFlushPendingFlag
             deferredTransportFlushes = 0
             transportOutBuffer.clear()
           } else if (!isTimerActive(TransportFlushTimer)) {
-            scheduleOnce(TransportFlushTimer, Duration.Zero)
+            // The plaintext batch already had its coalescing turn. A drained, writable session
+            // need not wait for another timer just to hand the ciphertext downstream.
+            if (batchTimerElapsed && phase == BidirectionalPhase && lastHandshakeStatus == NOT_HANDSHAKING &&
+              !userInBufferHasRemaining && userInput.isEmpty && transportOutput.isDemandAvailable)
+              flushToTransport()
+            else scheduleOnce(TransportFlushTimer, Duration.Zero)
           }
         }
 
@@ -1390,9 +1402,6 @@ import pekko.util.ByteString
 
             buffer.put(transportUnreadBuffer)
             transportUnreadBuffer.limit(unreadLimit)
-
-            if (!transportUnreadBuffer.hasRemaining)
-              TlsEngineHelpers.emptyReadBuffer(transportUnreadBuffer)
           }
 
         def putBackUnreadBuffer(buffer: ByteBuffer): Unit = {

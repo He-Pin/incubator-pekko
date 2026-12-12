@@ -26,6 +26,7 @@ import scala.util.Try
 import scala.util.control.NonFatal
 
 import org.apache.pekko
+import pekko.Done
 import pekko.NotUsed
 import pekko.annotation.DoNotInherit
 import pekko.annotation.InternalApi
@@ -270,6 +271,52 @@ import org.reactivestreams.Subscriber
     }
 
     (logic, p.future)
+  }
+}
+
+/**
+ * INTERNAL API
+ */
+@InternalApi private[pekko] final class ForeachSink[T](f: T => Unit)
+    extends GraphStageWithMaterializedValue[SinkShape[T], Future[Done]] {
+  private val in = Inlet[T]("foreach.in")
+  override val shape: SinkShape[T] = SinkShape(in)
+  override protected def initialAttributes: Attributes = DefaultAttributes.foreachSink and SourceLocation.forLambda(f)
+
+  override def createLogicAndMaterializedValue(inheritedAttributes: Attributes): (GraphStageLogic, Future[Done]) = {
+    val promise = Promise[Done]()
+    val logic = new GraphStageLogic(shape) with InHandler {
+      override def preStart(): Unit = pull(in)
+
+      override def onPush(): Unit = {
+        val elem = grab(in)
+        try f(elem)
+        catch {
+          case NonFatal(ex) =>
+            val decider = inheritedAttributes.mandatoryAttribute[ActorAttributes.SupervisionStrategy].decider
+            val directive = try decider(ex)
+            catch { case NonFatal(cause) => return onUpstreamFailure(cause) }
+            if (directive == Supervision.Stop) return onUpstreamFailure(ex)
+        }
+        pull(in)
+      }
+
+      override def onUpstreamFinish(): Unit = {
+        promise.success(Done)
+        completeStage()
+      }
+
+      override def onUpstreamFailure(ex: Throwable): Unit = {
+        promise.failure(ex)
+        failStage(ex)
+      }
+
+      override def postStop(): Unit =
+        if (!promise.isCompleted) promise.failure(new AbruptStageTerminationException(this))
+
+      setHandler(in, this)
+    }
+    (logic, promise.future)
   }
 }
 

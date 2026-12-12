@@ -17,7 +17,7 @@ import java.util.concurrent.atomic.AtomicIntegerArray
 
 import scala.annotation.nowarn
 import scala.concurrent.duration._
-import scala.concurrent.{ Await, Future }
+import scala.concurrent.{ Await, Future, Promise }
 
 import org.apache.pekko
 import pekko.Done
@@ -386,6 +386,53 @@ class SinkSpec extends StreamSpec with DefaultTimeout with ScalaFutures {
   }
 
   "The foreach sink" must {
+
+    "run the procedure in a single stage with its source location" in {
+      val sink = Sink.foreach[Int](_ => ())
+      sink.traversalBuilder.inSlots shouldBe 1
+      sink.getAttributes.nameOrDefault() shouldBe "foreachSink"
+      sink.getAttributes.get[Attributes.SourceLocation] shouldBe defined
+    }
+
+    "fail with the original upstream or procedure error" in {
+      val ex = new RuntimeException("failed")
+      (Source.failed[Int](ex).runWith(Sink.foreach(_ => ())).failed.futureValue should be).theSameInstanceAs(ex)
+      val sink = Sink.foreach[Int](_ => throw ex).withAttributes(supervisionStrategy(Supervision.stoppingDecider))
+      (Source.single(1).runWith(sink).failed.futureValue should be).theSameInstanceAs(ex)
+    }
+
+    "fail with the decider error if supervision throws" in {
+      val ex = new RuntimeException("decider failed")
+      val sink = Sink.foreach[Int](_ => throw new RuntimeException("failed"))
+        .withAttributes(supervisionStrategy(_ => throw ex))
+      (Source.single(1).runWith(sink).failed.futureValue should be).theSameInstanceAs(ex)
+    }
+
+    "skip only the failing element on resume and restart" in {
+      for (decider <- List(Supervision.resumingDecider, Supervision.restartingDecider)) {
+        val seen = Vector.newBuilder[Int]
+        val sink = Sink.foreach[Int] { n =>
+          if (n == 2) throw new RuntimeException("skip")
+          seen += n
+        }.withAttributes(supervisionStrategy(decider))
+        Source(1 to 3).runWith(sink).futureValue shouldBe Done
+        seen.result() shouldBe Vector(1, 3)
+      }
+    }
+
+    "fail the materialized future on abrupt termination" in {
+      val mat = Materializer(system)
+      val pulled = Promise[Unit]()
+      val source = Source.unfoldAsync[Unit, Int](()) { _ =>
+        pulled.success(())
+        Future.never
+      }
+      val result = source.runWith(Sink.foreach(_ => ()))(mat)
+      try pulled.future.futureValue
+      finally mat.shutdown()
+      result.failed.futureValue shouldBe a[AbruptStageTerminationException]
+    }
+
     "illustrate println" in {
       // #foreach
       val printlnSink: Sink[Any, Future[Done]] = Sink.foreach(println)

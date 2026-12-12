@@ -24,7 +24,9 @@ Invoke a given procedure for each element received. Note that it is not safe to 
 The sink materializes into a @scala[`Future[Done]`] @java[`CompletionStage<Done>`] which completes when the
 stream completes, or fails if the stream fails.
 
-Note that it is not safe to mutate state from the procedure.
+If the procedure throws, the default supervision strategy fails the stream and the materialized result
+with that exception. With `Resume` or `Restart`, the sink skips the failed element and invokes the
+procedure on the next element. Side effects that already occurred are not undone.
 
 See also:
 
@@ -45,7 +47,7 @@ Java
 
 @@@div { .callout }
 
-**cancels** never
+**cancels** when the procedure fails and supervision stops the stream
 
 **backpressures** when the previous procedure invocation has not yet completed
 

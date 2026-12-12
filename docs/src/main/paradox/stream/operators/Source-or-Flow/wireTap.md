@@ -9,7 +9,7 @@
 
 # wireTap
 
-Attaches the given `Sink` to this `Flow` as a wire tap, meaning that elements that pass through will also be sent to the wire-tap `Sink`, without the latter affecting the mainline flow.
+Observe elements with a function or a `Sink` while passing them downstream unchanged.
 
 @ref[Fan-out operators](../index.md#fan-out-operators)
 
@@ -23,16 +23,23 @@ Attaches the given `Sink` to this `Flow` as a wire tap, meaning that elements th
 
 ## Description
 
-Attaches the given `Sink` to this `Flow` as a wire tap, meaning that elements that pass
-through will also be sent to the wire-tap `Sink`, without the latter affecting the mainline flow.
-If the wire-tap `Sink` backpressures, elements that would've been sent to it will be dropped instead.
+The function overload (a `Procedure` in Java) runs synchronously on every element while the tap is active,
+before forwarding the element downstream. A slow callback can delay the stream. If the callback throws
+a non-fatal exception, the element still reaches downstream. By default the tap stops observing elements.
+With `Resume` or `Restart` supervision it continues with the next element.
+
+Earlier versions used a side sink for the function overload, so scheduling could cause the callback to miss
+elements. To keep independent demand, pass a `Sink` explicitly, for example `wireTap(Sink.foreach(f).async)`
+in Scala or `wireTap(Sink.foreach(f).async())` in Java.
+
+The `Sink` overload has independent demand. If the tap backpressures, it can miss elements while the main stream continues.
 
 ## Reactive Streams semantics
 
 @@@div { .callout }
 
-**emits** element is available and demand exists from the downstream; the element will
-also be sent to the wire-tap `Sink` if there is demand.
+**emits** when an element is available and downstream has demand. The callback runs synchronously
+while the tap is active. A wire-tap `Sink` receives elements according to its own demand.
 
 **backpressures** downstream backpressures
 

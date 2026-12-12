@@ -722,11 +722,11 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
     }.addAttributes(DefaultAttributes.mapOption))
 
   /**
-   * This is a simplified version of `wireTap(Sink)` that takes only a simple procedure.
-   * Elements will be passed into this "side channel" function, and any of its results will be ignored.
+   * Invoke the given procedure synchronously for each element and pass the element downstream unchanged.
+   * A slow procedure can delay the stream. For a tap with independent demand, use `wireTap(Sink)`.
    *
-   * If the wire-tap operation is slow (it backpressures), elements that would've been sent to it will be dropped instead.
-   * It is similar to [[#alsoTo]] but will not affect (i.e. backpressure) the flow tapped into.
+   * A non-fatal exception from the procedure leaves the main stream running. By default, the tap stops
+   * observing elements. With `Resume` or `Restart` supervision, it continues with the next element.
    *
    * This operation is useful for inspecting the passed through element, usually by means of side-effecting
    * operations (such as `println`, or emitting metrics), for each element without having to modify it.

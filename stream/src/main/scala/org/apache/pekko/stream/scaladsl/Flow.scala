@@ -1113,11 +1113,11 @@ trait FlowOps[+Out, +Mat] {
     map(f).collect { case Some(value) => value }.addAttributes(DefaultAttributes.mapOption)
 
   /**
-   * This is a simplified version of `wireTap(Sink)` that takes only a simple function.
-   * Elements will be passed into this "side channel" function, and any of its results will be ignored.
+   * Invoke the given function synchronously for each element and pass the element downstream unchanged.
+   * A slow function can delay the stream. For a tap with independent demand, use `wireTap(Sink)`.
    *
-   * If the wire-tap operation is slow (it backpressures), elements that would've been sent to it will be dropped instead.
-   * It is similar to `alsoTo` which does backpressure instead of dropping elements.
+   * A non-fatal exception from the function leaves the main stream running. By default, the tap stops
+   * observing elements. With `Resume` or `Restart` supervision, it continues with the next element.
    *
    * This operation is useful for inspecting the passed through element, usually by means of side-effecting
    * operations (such as `println`, or emitting metrics), for each element without having to modify it.
@@ -1135,7 +1135,7 @@ trait FlowOps[+Out, +Mat] {
    * '''Cancels when''' downstream cancels
    */
   def wireTap(f: Out => Unit): Repr[Out] =
-    wireTap(Sink.foreach(f)).named("wireTap")
+    via(new WireTapFunction(f))
 
   /**
    * Transform each input element into an `Iterable` of output elements that is

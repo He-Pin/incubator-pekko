@@ -216,6 +216,36 @@ import pekko.util.{ ConstantFun, OptionVal }
   override def toString = "DropWhile"
 }
 
+/**
+ * INTERNAL API
+ */
+@InternalApi private[pekko] final class WireTapFunction[T](f: T => Unit) extends SimpleLinearGraphStage[T] {
+  override def initialAttributes: Attributes = DefaultAttributes.wireTap and SourceLocation.forLambda(f)
+
+  override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
+    new GraphStageLogic(shape) with InHandler with OutHandler {
+      override def onPush(): Unit = {
+        val elem = grab(in)
+        try f(elem)
+        catch {
+          case NonFatal(ex) =>
+            // As with wireTap(Sink.foreach(f)), even a failing decider only cancels the tap.
+            val directive =
+              try inheritedAttributes.mandatoryAttribute[SupervisionStrategy].decider(ex)
+              catch { case NonFatal(_) => Supervision.Stop }
+            if (directive == Supervision.Stop) setHandler(in, () => push(out, grab(in)))
+        }
+        push(out, elem)
+      }
+
+      override def onPull(): Unit = pull(in)
+
+      setHandlers(in, out, this)
+    }
+
+  override def toString: String = "WireTapFunction"
+}
+
 private[stream] object Collect {
   // Cached function that can be used with PartialFunction.applyOrElse to ensure that A) the guard is only applied once,
   // and the caller can check the returned value with Collect.notApplied to query whether the PF was applied or not.

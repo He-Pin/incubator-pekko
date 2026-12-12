@@ -126,6 +126,27 @@ public class FlowTest extends StreamTestJupiter {
   }
 
   @Test
+  public void mustIsolateWireTapProcedureFailures() throws Exception {
+    final List<Integer> seen = new ArrayList<>();
+    final Flow<Integer, Integer, NotUsed> flow =
+        Flow.of(Integer.class)
+            .wireTap(
+                i -> {
+                  seen.add(i);
+                  if (i == 2) throw new Exception("tap");
+                });
+
+    final List<Integer> result =
+        Source.from(List.of(1, 2, 3))
+            .via(flow)
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS);
+    assertEquals(List.of(1, 2, 3), result);
+    assertEquals(List.of(1, 2), seen);
+  }
+
+  @Test
   public void mustBeAbleToUseDoOnFirst() throws Exception {
     final var invoked = new AtomicInteger(0);
     final var future =

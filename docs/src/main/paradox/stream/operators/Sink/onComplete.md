@@ -20,7 +20,12 @@ Invoke a callback when the stream has completed or failed.
 
 ## Description
 
-Invoke a callback when the stream has completed or failed.
+The sink consumes and discards all elements. It invokes the callback once with `Success(Done)` on
+normal completion, including for an empty stream, or with `Failure(cause)` on failure. If the stage
+stops before receiving either signal, the callback receives a `Failure` containing an
+`AbruptStageTerminationException`. A callback that throws is never retried.
+
+The sink materializes to `NotUsed`.
 
 ## Reactive Streams semantics
 

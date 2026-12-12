@@ -166,6 +166,7 @@ import pekko.stream._
     val actorRefSink = name("actorRefSink")
     val actorRefWithBackpressureSink = name("actorRefWithBackpressureSink")
     val queueSink = name("queueSink")
+    val onCompleteSink = name("onCompleteSink")
     val lazySink = name("lazySink")
     val eagerFutureSink = name("eagerFutureSink")
     val lazyFlow = name("lazyFlow")

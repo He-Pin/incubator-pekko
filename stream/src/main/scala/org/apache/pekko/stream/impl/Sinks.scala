@@ -26,6 +26,7 @@ import scala.util.Try
 import scala.util.control.NonFatal
 
 import org.apache.pekko
+import pekko.Done
 import pekko.NotUsed
 import pekko.annotation.DoNotInherit
 import pekko.annotation.InternalApi
@@ -133,6 +134,49 @@ import org.reactivestreams.Subscriber
   override def create(context: MaterializationContext): (Subscriber[Any], NotUsed) =
     (new CancellingSubscriber[Any], NotUsed)
   override def withAttributes(attr: Attributes): SinkModule[Any, NotUsed] = new CancelSink(attr, amendShape(attr))
+}
+
+/**
+ * INTERNAL API
+ */
+@InternalApi private[pekko] final class OnCompleteSink[T](callback: Try[Done] => Unit)
+    extends GraphStage[SinkShape[T]] {
+  private val in = Inlet[T]("onComplete.in")
+  override val shape: SinkShape[T] = SinkShape(in)
+  override protected def initialAttributes: Attributes = DefaultAttributes.onCompleteSink
+
+  override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
+    new GraphStageLogic(shape) with InHandler {
+      private var completionSignalled = false
+
+      override def preStart(): Unit = pull(in)
+
+      override def onPush(): Unit = {
+        grab(in)
+        pull(in)
+      }
+
+      private def signal(result: Try[Done]): Unit = {
+        // Mark completion before invoking user code so a throwing callback is never retried in postStop.
+        completionSignalled = true
+        callback(result)
+      }
+
+      override def onUpstreamFinish(): Unit = {
+        signal(Success(Done))
+        completeStage()
+      }
+
+      override def onUpstreamFailure(cause: Throwable): Unit = {
+        signal(Failure(cause))
+        failStage(cause)
+      }
+
+      override def postStop(): Unit =
+        if (!completionSignalled) signal(Failure(new AbruptStageTerminationException(this)))
+
+      setHandler(in, this)
+    }
 }
 
 /**

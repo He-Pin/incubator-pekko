@@ -14,8 +14,10 @@
 package org.apache.pekko.stream.impl.fusing
 
 import org.apache.pekko
+import pekko.stream.impl.OnCompleteSink
 import pekko.stream.scaladsl.{ Balance, Broadcast, Merge, Zip }
 import pekko.stream.testkit.StreamSpec
+import pekko.testkit.EventFilter
 
 class GraphInterpreterSpec extends StreamSpec with GraphInterpreterSpecKit {
   import GraphStages._
@@ -29,6 +31,35 @@ class GraphInterpreterSpec extends StreamSpec with GraphInterpreterSpecKit {
     val bcast = Broadcast[Int](2)
     val merge = Merge[Int](2)
     val balance = Balance[Int](2)
+
+    "release the element before an onComplete sink requests another" in new TestSetup {
+      val source = new UpstreamProbe[Int]("source")
+      val sink = new OnCompleteSink[Int](_ => ())
+      builder(sink).connect(source, sink.shape.in).init()
+      stepAll()
+      lastEvents() should ===(Set(RequestOne(source)))
+
+      source.onNext(42)
+      lastEvents() should ===(Set(RequestOne(source)))
+      interpreter.connections.head.slot shouldBe GraphInterpreter.Empty
+      source.onComplete()
+    }
+
+    "not invoke a throwing onComplete callback again in postStop" in new TestSetup {
+      val source = new UpstreamProbe[Int]("source")
+      var calls = 0
+      val sink = new OnCompleteSink[Int](_ => {
+        calls += 1
+        throw new IllegalArgumentException("callback failed")
+      })
+      builder(sink).connect(source, sink.shape.in).init()
+      stepAll()
+      EventFilter[IllegalArgumentException](pattern = ".*callback failed.*", occurrences = 1).intercept {
+        source.onComplete()
+        interpreter.finish()
+      }
+      calls shouldBe 1
+    }
 
     "implement identity" in new TestSetup {
       val source = new UpstreamProbe[Int]("source")

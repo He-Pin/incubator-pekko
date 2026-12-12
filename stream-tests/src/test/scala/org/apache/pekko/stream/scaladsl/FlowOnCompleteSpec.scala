@@ -13,6 +13,7 @@
 
 package org.apache.pekko.stream.scaladsl
 
+import scala.concurrent.Future
 import scala.concurrent.duration._
 import scala.util.Failure
 import scala.util.Success
@@ -20,6 +21,8 @@ import scala.util.control.NoStackTrace
 
 import org.apache.pekko
 import pekko.Done
+import pekko.NotUsed
+import pekko.stream.AbruptStageTerminationException
 import pekko.stream.Materializer
 import pekko.stream.testkit._
 import pekko.testkit.TestProbe
@@ -29,6 +32,28 @@ class FlowOnCompleteSpec extends StreamSpec("""
   """) with ScriptedTest {
 
   "A Flow with onComplete" must {
+
+    "materialize a single sink stage and return NotUsed" in {
+      val probe = TestProbe()
+      val sink = Sink.onComplete[Int](probe.ref ! _)
+      sink.traversalBuilder.inSlots shouldBe 1
+      sink.getAttributes.nameOrDefault() shouldBe "onCompleteSink"
+      Source.empty[Int].runWith(sink) shouldBe NotUsed
+      probe.expectMsg(Success(Done))
+    }
+
+    "signal abrupt termination when a fused stream stops without a terminal event" in {
+      val mat = Materializer(system)
+      val probe = TestProbe()
+      val source = Source.unfoldAsync[Unit, Int](()) { _ =>
+        probe.ref ! Done
+        Future.never
+      }
+      source.runWith(Sink.onComplete[Int](probe.ref ! _))(mat)
+      try probe.expectMsg(Done)
+      finally mat.shutdown()
+      probe.expectMsgType[Failure[?]].exception shouldBe a[AbruptStageTerminationException]
+    }
 
     "invoke callback on normal completion" in {
       val onCompleteProbe = TestProbe()

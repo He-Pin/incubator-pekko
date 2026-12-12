@@ -109,6 +109,23 @@ import org.reactivestreams.Subscriber
     },
     GraphStageTag -> DefaultPhase)
 
+  // Cache the existing constructors once. Keep DefaultPhases as the source of the mappings.
+  private val sinkPhase = DefaultPhases(SinkModuleIslandTag)
+  private val sourcePhase = DefaultPhases(SourceModuleIslandTag)
+  private val processorPhase = DefaultPhases(ProcessorModuleIslandTag)
+  private val tlsPhase = DefaultPhases(TlsModuleIslandTag)
+
+  /** INTERNAL API */
+  @InternalApi private[stream] def phaseFor(phases: Map[IslandTag, Phase[Any]], tag: IslandTag): Phase[Any] = {
+    if (phases ne DefaultPhases) phases(tag)
+    else if (tag eq GraphStageTag) DefaultPhase
+    else if (tag eq SinkModuleIslandTag) sinkPhase
+    else if (tag eq SourceModuleIslandTag) sourcePhase
+    else if (tag eq ProcessorModuleIslandTag) processorPhase
+    else if (tag eq TlsModuleIslandTag) tlsPhase
+    else phases(tag)
+  }
+
   def apply(
       context: ActorContext,
       namePrefix: String,
@@ -245,7 +262,8 @@ private final case class SavedIslandData(
     islandStateStack.add(
       SavedIslandData(previousIslandOffset, currentGlobalOffset, currentIslandSkippedSlots, previousPhase))
 
-    currentPhase = phases(tag)(settings, attributes, materializer, nextIslandName())
+    val phase = PhasedFusingActorMaterializer.phaseFor(phases, tag)
+    currentPhase = phase(settings, attributes, materializer, nextIslandName())
     activePhases.add(currentPhase)
 
     // Resolve the phase to be used to materialize this island

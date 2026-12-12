@@ -371,6 +371,10 @@ package org.apache.pekko.stream
  *  to [[org.apache.pekko.stream.impl.PhaseIsland]]s. For example a default fused island will be actually wired by
  *  [[org.apache.pekko.stream.impl.GraphStageIsland]].
  *
+ *  When entering a nested island the materializer selects its phase by tag. Only the built-in phase map
+ *  uses direct reference comparisons for the standard tags. A supplied phase map always handles its own
+ *  lookups, including overrides of standard tags and any default for missing tags.
+ *
  *  First, look at a traversal that has two islands:
  *
  *    |----Island1-----|----Island2(enclosed)----|-----Island1-----|

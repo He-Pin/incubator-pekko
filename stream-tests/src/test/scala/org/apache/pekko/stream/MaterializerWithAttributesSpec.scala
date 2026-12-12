@@ -18,6 +18,10 @@ import scala.concurrent.duration._
 import org.apache.pekko
 import pekko.actor.Actor
 import pekko.actor.Props
+import pekko.stream.impl.GraphStageTag
+import pekko.stream.impl.IslandTag
+import pekko.stream.impl.Phase
+import pekko.stream.impl.PhasedFusingActorMaterializer
 import pekko.stream.scaladsl.Sink
 import pekko.stream.scaladsl.Source
 import pekko.stream.stage.GraphStageLogic
@@ -67,6 +71,41 @@ class MaterializerWithAttributesSpec extends PekkoSpec with ImplicitSender {
 
   private def names(attributes: Attributes): List[String] =
     attributes.attributeList.collect { case Attributes.Name(n) => n }
+
+  "Nested island phase selection" should {
+    import PhasedFusingActorMaterializer.{ DefaultPhase, DefaultPhases, phaseFor }
+
+    "reuse the registered phase for every standard tag" in {
+      DefaultPhases.foreach { case (tag, phase) =>
+        (phaseFor(DefaultPhases, tag) should be).theSameInstanceAs(phase)
+      }
+      an[NoSuchElementException] should be thrownBy phaseFor(DefaultPhases, new IslandTag {})
+    }
+
+    "honor a custom map even for a standard tag and its missing-key policy for other tags" in {
+      val visited = Vector.newBuilder[IslandTag]
+      val phases = Map.empty[IslandTag, Phase[Any]].withDefault { tag =>
+        visited += tag
+        DefaultPhase
+      }
+      val other = new IslandTag {}
+      (phaseFor(phases, GraphStageTag) should be).theSameInstanceAs(DefaultPhase)
+      (phaseFor(phases, other) should be).theSameInstanceAs(DefaultPhase)
+      visited.result() shouldBe Seq(GraphStageTag, other)
+    }
+
+    "consult the supplied map when an async source enters its own island" in {
+      val mat = SystemMaterializer(system).materializer.asInstanceOf[PhasedFusingActorMaterializer]
+      val graph = Source.fromGraph(AttributesSource).async.to(Sink.ignore)
+      val visited = Vector.newBuilder[IslandTag]
+      val phases = Map.empty[IslandTag, Phase[Any]].withDefault { tag =>
+        visited += tag
+        DefaultPhases(tag)
+      }
+      mat.materialize(graph, mat.defaultAttributes, DefaultPhase, phases)
+      visited.result() shouldBe Seq(GraphStageTag)
+    }
+  }
 
   "A system level materializer with default attributes" should {
     "apply its attributes to streams it materializes" in {

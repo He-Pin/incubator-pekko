@@ -20,9 +20,10 @@ Materialize a @scala[`Future[Option[T]]`] @java[`CompletionStage<Optional<T>>`] 
 
 ## Description
 
-Materialize a @scala[`Future[Option[T]]`] @java[`CompletionStage<Optional<T>>`] which completes with the last value
-emitted wrapped in an @scala[`Some`] @java[`Optional`] when the stream completes. if the stream completes with no elements the `CompletionStage` is
-completed with @scala[`None`] @java[an empty `Optional`].
+The sink retains only the most recent element. When upstream completes, the sink completes its
+@scala[`Future`] @java[`CompletionStage`] with that element wrapped in @scala[`Some`] @java[`Optional`].
+An empty stream produces @scala[`None`] @java[an empty `Optional`].
+If upstream fails, the result fails with that exception even if the sink already received elements.
 
 ## Example
 

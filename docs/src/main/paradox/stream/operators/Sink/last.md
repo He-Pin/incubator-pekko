@@ -20,8 +20,10 @@ Materializes into a @scala[`Future`] @java[`CompletionStage`] which will complet
 
 ## Description
 
-Materializes into a @scala[`Future`] @java[`CompletionStage`] which will complete with the last value emitted when the stream
-completes. If the stream completes with no elements the @scala[`Future`] @java[`CompletionStage`] is failed.
+The sink retains only the most recent element. When upstream completes, the sink completes its
+@scala[`Future`] @java[`CompletionStage`] with that element.
+An empty stream fails the result with `NoSuchElementException`.
+If upstream fails, the result fails with that exception even if the sink already received elements.
 
 ## Example
 

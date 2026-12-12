@@ -227,6 +227,105 @@ import org.reactivestreams.Subscriber
 /**
  * INTERNAL API
  */
+@InternalApi private[pekko] final class HeadStage[T] extends GraphStageWithMaterializedValue[SinkShape[T], Future[T]] {
+  private val in = Inlet[T]("head.in")
+  override val shape: SinkShape[T] = SinkShape(in)
+  override protected def initialAttributes: Attributes = DefaultAttributes.headSink
+
+  override def createLogicAndMaterializedValue(inheritedAttributes: Attributes): (GraphStageLogic, Future[T]) = {
+    val promise = Promise[T]()
+    val logic = new GraphStageLogic(shape) with InHandler {
+      override def preStart(): Unit = pull(in)
+
+      override def onPush(): Unit = {
+        promise.success(grab(in))
+        completeStage()
+      }
+
+      override def onUpstreamFinish(): Unit = {
+        promise.failure(new NoSuchElementException("head of empty stream"))
+        completeStage()
+      }
+
+      override def onUpstreamFailure(ex: Throwable): Unit = {
+        promise.failure(ex)
+        failStage(ex)
+      }
+
+      override def postStop(): Unit =
+        if (!promise.isCompleted) promise.failure(new AbruptStageTerminationException(this))
+
+      setHandler(in, this)
+    }
+    (logic, promise.future)
+  }
+}
+
+/**
+ * INTERNAL API
+ */
+@InternalApi private[pekko] sealed abstract class LastElementStage[T, R]
+    extends GraphStageWithMaterializedValue[SinkShape[T], Future[R]] {
+  private val in = Inlet[T]("last.in")
+  override val shape: SinkShape[T] = SinkShape(in)
+
+  protected def completePromise(promise: Promise[R], last: OptionVal[T]): Unit
+
+  override def createLogicAndMaterializedValue(inheritedAttributes: Attributes): (GraphStageLogic, Future[R]) = {
+    val promise = Promise[R]()
+    val logic = new GraphStageLogic(shape) with InHandler {
+      private var last: OptionVal[T] = OptionVal.none
+
+      override def preStart(): Unit = pull(in)
+
+      override def onPush(): Unit = {
+        last = OptionVal.Some(grab(in))
+        pull(in)
+      }
+
+      override def onUpstreamFinish(): Unit = {
+        completePromise(promise, last)
+        completeStage()
+      }
+
+      override def onUpstreamFailure(ex: Throwable): Unit = {
+        promise.failure(ex)
+        failStage(ex)
+      }
+
+      override def postStop(): Unit = {
+        last = OptionVal.none
+        if (!promise.isCompleted) promise.failure(new AbruptStageTerminationException(this))
+      }
+
+      setHandler(in, this)
+    }
+    (logic, promise.future)
+  }
+}
+
+/**
+ * INTERNAL API
+ */
+@InternalApi private[pekko] final class LastStage[T] extends LastElementStage[T, T] {
+  override protected def initialAttributes: Attributes = DefaultAttributes.lastSink
+  override protected def completePromise(promise: Promise[T], last: OptionVal[T]): Unit =
+    if (last.isDefined) promise.success(last.get)
+    else promise.failure(new NoSuchElementException("last of empty stream"))
+}
+
+/**
+ * INTERNAL API
+ */
+@InternalApi private[pekko] final class LastOptionStage[T] extends LastElementStage[T, Option[T]] {
+  override protected def initialAttributes: Attributes = DefaultAttributes.lastOptionSink
+  override protected def completePromise(promise: Promise[Option[T]], last: OptionVal[T]): Unit =
+    promise.success(last.toOption)
+}
+
+/**
+ * INTERNAL API
+ */
 @InternalApi private[pekko] final class SeqStage[T, That](
     implicit cbf: scala.collection.Factory[T, That with immutable.Iterable[?]])
     extends GraphStageWithMaterializedValue[SinkShape[T], Future[That]] {

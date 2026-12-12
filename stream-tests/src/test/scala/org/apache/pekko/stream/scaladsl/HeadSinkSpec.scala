@@ -15,11 +15,15 @@ package org.apache.pekko.stream.scaladsl
 
 import scala.concurrent.Await
 import scala.concurrent.Future
+import scala.concurrent.Promise
 import scala.concurrent.duration._
 
 import org.apache.pekko
+import pekko.stream.AbruptStageTerminationException
 import pekko.stream.AbruptTerminationException
+import pekko.stream.Attributes
 import pekko.stream.Materializer
+import pekko.stream.impl.MaterializeAtomic
 import pekko.stream.testkit._
 
 class HeadSinkSpec extends StreamSpec("""
@@ -27,6 +31,27 @@ class HeadSinkSpec extends StreamSpec("""
   """) with ScriptedTest {
 
   "A Flow with Sink.head" must {
+
+    "materialize the result directly and retain a single-element input buffer" in {
+      val sink = Sink.head[Int]
+      sink.traversalBuilder.traversalSoFar shouldBe a[MaterializeAtomic]
+      sink.getAttributes.get[Attributes.InputBuffer] shouldBe Some(Attributes.InputBuffer(1, 1))
+      sink.getAttributes.nameOrDefault() shouldBe "headSink"
+      Source.single(42).runWith(sink).futureValue shouldBe 42
+    }
+
+    "fail if a fused stream stops before the first element" in {
+      val mat = Materializer(system)
+      val pulled = Promise[Unit]()
+      val source = Source.unfoldAsync[Unit, Int](()) { _ =>
+        pulled.success(())
+        Future.never
+      }
+      val result = source.runWith(Sink.head)(mat)
+      try pulled.future.futureValue
+      finally mat.shutdown()
+      result.failed.futureValue shouldBe a[AbruptStageTerminationException]
+    }
 
     "yield the first value for simple source" in {
       implicit val ec = system.dispatcher

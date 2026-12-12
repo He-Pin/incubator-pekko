@@ -335,8 +335,11 @@ First appeared in Pekko 1.7.1. ([PR3491](https://github.com/apache/pekko/pull/34
 stream stage errors. ([PR2805](https://github.com/apache/pekko/pull/2805))
 * `pekko.stream.materializer.stage-actor-drain-batch` bounds the number of stage-actor messages
 drained per envelope for lazily materialized stage actors. ([PR3035](https://github.com/apache/pekko/pull/3035))
-* `pekko.stream.materializer.tls.engine` selects the stream TLS engine implementation
-(`"legacy-actor"` or the opt-in `"graph-stage"`). ([PR2878](https://github.com/apache/pekko/pull/2878))
+* `pekko.stream.materializer.tls.engine` selects the stream TLS engine implementation.
+Pekko 2.0.x defaults to `"legacy-actor"`. Starting with 2.1.0, `"graph-stage"` is the default
+and `"legacy-actor"` is deprecated. The new default can delay shutdown while draining accepted
+plaintext. See @ref[TLS closing policies](../stream/stream-io.md#tls-closing-policies) before upgrading.
+([PR2878](https://github.com/apache/pekko/pull/2878), [#4067](https://github.com/apache/pekko/issues/4067))
 
 ### Serialization bindings
 

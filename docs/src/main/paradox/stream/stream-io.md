@@ -173,7 +173,13 @@ Java
 where `connections` is the source returned by `bindWithTls`.]
 See the @scala[@scaladoc[`Tcp Scaladoc`](pekko.stream.scaladsl.Tcp)]@java[@javadoc[`Tcp Javadoc`](pekko.stream.javadsl.Tcp)] for details.
 
-The TLS engine defaults to `legacy-actor`; `graph-stage` remains an opt-in alternative.
+Since Pekko 2.1.0 the default stream TLS engine is `graph-stage`. When upgrading from 2.0.x,
+review the @ref[TLS closing policies](stream-io.md#tls-closing-policies), particularly if
+your application relies on immediate cancellation. To temporarily retain the previous behavior,
+set `pekko.stream.materializer.tls.engine = "legacy-actor"` in `application.conf`.
+This fallback is deprecated as of 2.1.0. [#4068](https://github.com/apache/pekko/issues/4068)
+proposes removing it in the next major release.
+
 Selection is process-wide and read once when the TLS factories are initialized, using application
 configuration rather than an individual `ActorSystem` configuration. A non-blank
 `pekko.stream.materializer.tls.engine` system property takes precedence. An empty or
@@ -221,7 +227,7 @@ Message sizes are unbounded, so termination can be delayed until that data is se
 a renegotiation request is discarded, and draining stops if a new handshake is required. A TLS 1.3
 post-handshake message such as a KeyUpdate is not a new handshake, so the response is sent and draining
 continues; in TLS 1.2 any further handshake stops the drain. Cancellation
-during a handshake or a transport failure can still prevent delivery. The default `legacy-actor`
+during a handshake or a transport failure can still prevent delivery. The deprecated `legacy-actor`
 engine discards accepted plaintext on cancellation. Use the `IgnoreCancel` closing policy
 (`TLSClosing.ignoreCancel()` in Java) if the handler needs to continue producing a response after it
 stops reading.

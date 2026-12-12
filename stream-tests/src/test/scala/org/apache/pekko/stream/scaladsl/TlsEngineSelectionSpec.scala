@@ -33,6 +33,9 @@ import pekko.NotUsed
 import pekko.actor.ActorSystem
 import pekko.stream.TLSProtocol._
 import pekko.stream._
+import pekko.stream.impl.TraversalTestUtils
+import pekko.stream.impl.fusing.GraphStageModule
+import pekko.stream.impl.io.{ TlsGraphStage, TlsModule }
 import pekko.stream.io.TlsSpec
 import pekko.testkit.PekkoSpec
 import pekko.testkit.TestDuration
@@ -87,18 +90,19 @@ class TlsEngineSelectionSpec extends PekkoSpec {
     // TLS chooses its engine once per JVM. Exercise the public Scala and Java
     // factories in separate processes rather than mutate this JVM's singleton.
     for ((description, config, property, expected) <- Seq(
-        ("use the reference default", None, None, "legacy-actor"),
-        ("fall back when the config key is missing", Some("null"), None, "legacy-actor"),
+        ("use the GraphStage engine by default", None, None, "graph-stage"),
+        ("fall back to GraphStage when the config key is missing", Some("null"), None, "graph-stage"),
         ("honor explicit graph-stage config", Some("graph-stage"), None, "graph-stage"),
         ("retain explicit legacy config", Some("legacy-actor"), None, "legacy-actor"),
+        ("restore the legacy engine with a system property alone", None, Some("legacy-actor"), "legacy-actor"),
         ("let a legacy property override graph-stage config", Some("graph-stage"), Some("legacy-actor"),
           "legacy-actor"),
         ("let a graph-stage property override legacy config", Some("legacy-actor"), Some("graph-stage"), "graph-stage"),
         ("trim a non-blank property", Some("legacy-actor"), Some(" graph-stage "), "graph-stage"),
         ("override an unresolved substitution", Some("${nonexistent}"), Some("graph-stage"), "graph-stage"),
         ("override a config value of the wrong type", Some("[graph-stage]"), Some("legacy-actor"), "legacy-actor"),
-        ("use the reference default with an empty property", None, Some(""), "legacy-actor"),
-        ("use the missing-key fallback with a blank property", Some("null"), Some("  "), "legacy-actor"),
+        ("use the reference default with an empty property", None, Some(""), "graph-stage"),
+        ("use the missing-key fallback with a blank property", Some("null"), Some("  "), "graph-stage"),
         ("resolve application substitutions with a blank property", Some("${selection}\nselection = legacy-actor"),
           Some("  "), "legacy-actor"),
         ("ignore an empty property", Some("legacy-actor"), Some(""), "legacy-actor"),
@@ -155,15 +159,25 @@ object TlsEngineSelectionProbe {
           require(error.getCause.getMessage.contains("Unsupported TLS engine [unsupported]"))
       }
     } else {
+      val first = TLS(unusedEngine, IgnoreComplete)
+      // Changing the property after initialization must not change either DSL's engine.
+      System.setProperty("pekko.stream.materializer.tls.engine",
+        if (expected == "graph-stage") "legacy-actor" else "graph-stage")
       val shapes = Seq(
-        TLS(unusedEngine, IgnoreComplete),
+        first,
         TLS(unusedEngine, (_: SSLSession) => Success(()), IgnoreComplete),
         javadsl.TLS.create(() => unusedEngine(), IgnoreComplete).asScala,
         javadsl.TLS.create(() => unusedEngine(), (_: SSLSession) => (), IgnoreComplete).asScala)
       shapes.foreach { graph =>
         require(graph.getAttributes.contains(Attributes.AsyncBoundary) == (expected == "graph-stage"))
-        val port = graph.shape.in1.s
-        require(if (expected == "graph-stage") port == "TlsGraphStage.plainIn" else port.endsWith(".transportIn"))
+        val closed =
+          graph.traversalBuilder.wire(graph.shape.out1, graph.shape.in2).wire(graph.shape.out2, graph.shape.in1)
+        val modules = TraversalTestUtils.testMaterialize(closed).attributesAssignments.map(_._1)
+        modules match {
+          case List(GraphStageModule(_, _, _: TlsGraphStage)) => require(expected == "graph-stage")
+          case List(_: TlsModule)                             => require(expected == "legacy-actor")
+          case _                                              => throw new AssertionError(s"Unexpected TLS modules: $modules")
+        }
       }
 
       implicit val system: ActorSystem = ActorSystem("TlsEngineSelectionProbe")

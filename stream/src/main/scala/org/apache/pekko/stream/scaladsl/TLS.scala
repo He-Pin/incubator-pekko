@@ -60,8 +60,9 @@ import com.typesafe.config.{ ConfigException, ConfigFactory }
  * message such as a KeyUpdate is not a new handshake and does not stop the drain;
  * in TLS 1.2 any further handshake stops it. The drain continues after a
  * TLS 1.3 peer sends `close_notify`, but a TLS 1.2 `close_notify` ends it. The engine
- * is selected with `pekko.stream.materializer.tls.engine`, which defaults to
- * `legacy-actor`.
+ * is selected once at initialization with `pekko.stream.materializer.tls.engine`.
+ * Since 2.1.0 the default is `graph-stage`. The deprecated `legacy-actor`
+ * option remains available for migration from 2.0.x.
  *
  * Especially for a client the common idiom of attaching
  * a finite Source to the plaintext input and transforming the plaintext response
@@ -107,7 +108,7 @@ object TLS {
         .withFallback(ConfigFactory.defaultReferenceUnresolved())
         .resolve()
         .getString(TlsEngineKey)
-    } catch { case _: ConfigException.Missing => LegacyActorEngineName }
+    } catch { case _: ConfigException.Missing => GraphStageEngineName }
 
   private val selectedEngine: StreamTlsEngine = {
     val configured = configuredEngineName(Option(System.getProperty(TlsEngineKey)), configuredEngineNameFromConfig)

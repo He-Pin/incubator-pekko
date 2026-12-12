@@ -13,15 +13,16 @@
 
 package org.apache.pekko.stream.snapshot
 
-import java.net.InetSocketAddress
 import javax.net.ssl.SSLContext
 
 import scala.concurrent.Promise
+import scala.util.Success
 
 import org.apache.pekko
-import pekko.stream.scaladsl.{ Flow, GraphDSL, Keep, Merge, Partition, Sink, Source, Tcp }
+import pekko.stream.impl.io.TlsModule
+import pekko.stream.scaladsl.{ BidiFlow, Flow, GraphDSL, Keep, Merge, Partition, Sink, Source }
 import pekko.stream.testkit.scaladsl.TestSink
-import pekko.stream.{ FlowShape, Materializer }
+import pekko.stream.{ Attributes, FlowShape, IgnoreComplete, Materializer }
 import pekko.testkit.PekkoSpec
 
 class MaterializerStateSpec extends PekkoSpec() {
@@ -60,18 +61,24 @@ class MaterializerStateSpec extends PekkoSpec() {
     }
 
     "snapshot a running stream that includes a TLSActor" in {
-      Source.never
-        .via(Tcp(system).outgoingConnectionWithTls(InetSocketAddress.createUnresolved("pekko.io", 443),
+      // This snapshot covers the legacy actor, regardless of the process-wide engine setting.
+      implicit val mat = Materializer(system)
+      try {
+        val tls = BidiFlow.fromGraph(TlsModule(Attributes.none,
           () => {
-            val engine = SSLContext.getDefault.createSSLEngine("pekko.io", 443)
+            val engine = SSLContext.getDefault.createSSLEngine()
             engine.setUseClientMode(true)
             engine
-          }))
-        .runWith(Sink.seq)
+          }, _ => Success(()), IgnoreComplete))
+        val transport = Flow.fromSinkAndSource(Sink.ignore, Source.never)
+        Source.never.via(tls.join(transport)).runWith(Sink.seq)
 
-      val snapshots = MaterializerState.streamSnapshots(system).futureValue
-      snapshots.size should be(2)
-      snapshots.toString should include("TLS-")
+        val snapshots = MaterializerState.streamSnapshots(mat).futureValue
+        snapshots.size should be(2)
+        snapshots.toString should include("TLS-")
+      } finally {
+        mat.shutdown()
+      }
     }
 
     "snapshot a stream that has a stopped stage" in {

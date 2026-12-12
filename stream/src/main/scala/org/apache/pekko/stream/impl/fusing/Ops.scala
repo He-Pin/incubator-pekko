@@ -13,6 +13,7 @@
 
 package org.apache.pekko.stream.impl.fusing
 
+import java.util.Optional
 import java.util.concurrent.TimeUnit.NANOSECONDS
 
 import scala.annotation.nowarn
@@ -29,6 +30,7 @@ import pekko.actor.{ ActorRef, Terminated }
 import pekko.annotation.InternalApi
 import pekko.event.Logging.LogLevel
 import pekko.event._
+import pekko.japi.function
 import pekko.stream.ActorAttributes.SupervisionStrategy
 import pekko.stream.Attributes.SourceLocation
 import pekko.stream.Attributes.{ InputBuffer, LogLevels }
@@ -85,6 +87,76 @@ import pekko.util.{ ConstantFun, OptionVal }
 
       setHandlers(in, out, this)
     }
+}
+
+/**
+ * INTERNAL API
+ */
+@InternalApi private[pekko] final class MapOption[In, Out](
+    f: In => Option[Out]) extends GraphStage[FlowShape[In, Out]] {
+  private val in = Inlet[In]("MapOption.in")
+  private val out = Outlet[Out]("MapOption.out")
+  override val shape = FlowShape(in, out)
+
+  override def initialAttributes: Attributes = DefaultAttributes.mapOption and SourceLocation.forLambda(f)
+
+  override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
+    new GraphStageLogic(shape) with InHandler with OutHandler {
+      override def onPush(): Unit =
+        try {
+          val result = f(grab(in))
+          ReactiveStreamsCompliance.requireNonNullElement(result)
+          if (result.isDefined) push(out, result.get)
+          else pull(in)
+        } catch {
+          case NonFatal(ex) =>
+            inheritedAttributes.mandatoryAttribute[SupervisionStrategy].decider(ex) match {
+              case Supervision.Stop => failStage(ex)
+              case _                => pull(in)
+            }
+        }
+
+      override def onPull(): Unit = pull(in)
+
+      setHandlers(in, out, this)
+    }
+
+  override def toString: String = "MapOption"
+}
+
+/**
+ * INTERNAL API
+ */
+@InternalApi private[pekko] final class MapOptional[In, Out](
+    f: function.Function[? >: In, ? <: Optional[? <: Out]]) extends GraphStage[FlowShape[In, Out]] {
+  private val in = Inlet[In]("MapOptional.in")
+  private val out = Outlet[Out]("MapOptional.out")
+  override val shape = FlowShape(in, out)
+
+  override def initialAttributes: Attributes = DefaultAttributes.mapOption and SourceLocation.forLambda(f)
+
+  override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
+    new GraphStageLogic(shape) with InHandler with OutHandler {
+      override def onPush(): Unit =
+        try {
+          val result = f.apply(grab(in))
+          ReactiveStreamsCompliance.requireNonNullElement(result)
+          if (result.isPresent) push(out, result.get())
+          else pull(in)
+        } catch {
+          case NonFatal(ex) =>
+            inheritedAttributes.mandatoryAttribute[SupervisionStrategy].decider(ex) match {
+              case Supervision.Stop => failStage(ex)
+              case _                => pull(in)
+            }
+        }
+
+      override def onPull(): Unit = pull(in)
+
+      setHandlers(in, out, this)
+    }
+
+  override def toString: String = "MapOptional"
 }
 
 /**

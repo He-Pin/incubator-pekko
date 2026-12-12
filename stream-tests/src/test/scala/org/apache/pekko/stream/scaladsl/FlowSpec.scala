@@ -662,6 +662,57 @@ class FlowSpec extends StreamSpec(ConfigFactory.parseString("""
       val result = Source(1 to 5).via(flow).runWith(Sink.seq).futureValue
       result should ===(Seq(4, 8))
     }
+
+    val scalaMapper = Flow[Int].mapOption {
+      case 1 => throw TestException
+      case 2 => null
+      case 3 => None
+      case n => Some(n * 10)
+    }
+    val javaMapper = pekko.stream.javadsl.Flow.create[Int]().mapOption[Int] {
+      case 1 => throw TestException
+      case 2 => null
+      case 3 => java.util.Optional.empty[Int]()
+      case n => java.util.Optional.of(n * 10)
+    }.asScala
+
+    for ((name, flow) <- Seq("Scala" -> scalaMapper, "Java" -> javaMapper)) {
+      s"use a single stage for $name mapOption" in {
+        val graph = TraversalTestUtils.testMaterialize(flow.traversalBuilder.wire(flow.shape.out, flow.shape.in))
+        graph.connections shouldBe 1
+        graph.attributesAssignments should have size 1
+        val attributes = graph.attributesAssignments.head._2
+        attributes.nameOrDefault() shouldBe "mapOption"
+        attributes.get[Attributes.SourceLocation] shouldBe defined
+      }
+
+      s"fail $name mapOption on an exception or a null result by default" in {
+        Source.single(1).via(flow).runWith(Sink.seq).failed.futureValue shouldBe TestException
+        val error = Source.single(2).via(flow).runWith(Sink.seq).failed.futureValue
+        error shouldBe a[NullPointerException]
+        error.getMessage shouldBe ReactiveStreamsCompliance.ElementMustNotBeNullMsg
+      }
+
+      for (directive <- Seq(Supervision.Resume, Supervision.Restart)) {
+        s"retain demand across skipped $name mapOption inputs with $directive supervision" in {
+          Source(1 to 4)
+            .via(flow.withAttributes(ActorAttributes.supervisionStrategy(_ => directive)))
+            .runWith(TestSink[Int]())
+            .request(1)
+            .expectNext(40)
+            .expectComplete()
+        }
+      }
+    }
+
+    "supervise Some(null) like any other null stream element" in {
+      val flow = Flow[Int].mapOption(i => Some(if (i == 1) null else i.toString))
+      Source.single(1).via(flow).runWith(Sink.seq).failed.futureValue shouldBe a[NullPointerException]
+      Source(1 to 2)
+        .via(flow.withAttributes(ActorAttributes.supervisionStrategy(Supervision.resumingDecider)))
+        .runWith(Sink.seq)
+        .futureValue shouldBe Seq("2")
+    }
   }
 
   object TestException extends RuntimeException with NoStackTrace

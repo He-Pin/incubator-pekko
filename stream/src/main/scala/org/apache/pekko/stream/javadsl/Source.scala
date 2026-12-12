@@ -38,7 +38,7 @@ import pekko.japi.function.Creator
 import pekko.japi.{ JavaPartialFunction, Pair, function }
 import pekko.stream._
 import pekko.stream.impl.Stages.DefaultAttributes
-import pekko.stream.impl.fusing.{ RangeSource, StatefulMapConcat, ZipWithIndexJava }
+import pekko.stream.impl.fusing.{ MapOptional, RangeSource, StatefulMapConcat, ZipWithIndexJava }
 import pekko.stream.impl.{ LinearTraversalBuilder, UnfoldAsyncJava, UnfoldJava }
 import pekko.util._
 import pekko.{ Done, NotUsed }
@@ -2202,10 +2202,11 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
   /**
    * Transform each input element into an `Optional` of output element.
    * If the mapping function returns `Optional.empty()`, the element is filtered out.
+   * Returning `null` raises a `NullPointerException` subject to supervision.
    *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute.
    *
-   * '''Emits when''' the mapping function returns `Optional`
+   * '''Emits when''' the mapping function returns a non-empty `Optional`
    *
    * '''Backpressures when''' downstream backpressures
    *
@@ -2216,9 +2217,7 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
    * @since 1.3.0
    */
   def mapOption[T](f: function.Function[? >: Out, ? <: Optional[? <: T]]): javadsl.Source[T, Mat] =
-    new Source(delegate.map(f(_)).collect {
-      case e if e.isPresent => e.get()
-    }.addAttributes(DefaultAttributes.mapOption))
+    new Source(delegate.via(new MapOptional[Out, T](f)))
 
   /**
    * This is a simplified version of `wireTap(Sink)` that takes only a simple procedure.

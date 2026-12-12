@@ -1096,6 +1096,7 @@ trait FlowOps[+Out, +Mat] {
    * Transform each input element into an `Option` of output element.
    * If the function returns `Some(value)`, that value is emitted downstream.
    * If the function returns `None`, no element is emitted downstream.
+   * Returning `null` or `Some(null)` raises a `NullPointerException` subject to supervision.
    *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute.
    *
@@ -1110,7 +1111,7 @@ trait FlowOps[+Out, +Mat] {
    * @since 1.3.0
    */
   def mapOption[T](f: Out => Option[T]): Repr[T] =
-    map(f).collect { case Some(value) => value }.addAttributes(DefaultAttributes.mapOption)
+    via(new MapOption(f))
 
   /**
    * This is a simplified version of `wireTap(Sink)` that takes only a simple function.

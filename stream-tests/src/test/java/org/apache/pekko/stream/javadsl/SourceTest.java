@@ -2235,6 +2235,25 @@ public class SourceTest extends StreamTestJupiter {
   }
 
   @Test
+  public void mustBeAbleToMapOptionOnSubstreams() throws Exception {
+    final Function<Integer, Optional<Integer>> even =
+        i -> i % 2 == 0 ? Optional.of(i * 10) : Optional.empty();
+    final Flow<Integer, Integer, NotUsed> flow =
+        Flow.of(Integer.class).groupBy(1, i -> 0).mapOption(even).mergeSubstreams();
+
+    final List<Integer> values =
+        Source.from(List.of(1, 2, 3, 4))
+            .groupBy(1, i -> 0)
+            .mapOption(even)
+            .mergeSubstreams()
+            .via(flow)
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS);
+    assertEquals(List.of(200, 400), values);
+  }
+
+  @Test
   public void mustAcceptFunctionsOverWiderAndNarrowerTypes() throws Exception {
     // functions may accept a supertype of the element and return a subtype of the result
     final Predicate<Number> positive = n -> n.intValue() > 0;

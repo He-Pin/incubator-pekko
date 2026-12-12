@@ -17,7 +17,7 @@
 
 # mapOption
 
-Transform each element in the stream by calling a mapping function with it and emits the contained item if present.
+Apply a mapping function to each element and emit the result if present.
 
 @ref[Simple operators](../index.md#simple-operators)
 
@@ -28,7 +28,11 @@ Transform each element in the stream by calling a mapping function with it and e
 
 ## Description
 
-Transform each element in the stream by calling a mapping function with it and emits the contained item if present.
+Return `Some(value)` in Scala or `Optional.of(value)` in Java to emit a value.
+Return `None` or `Optional.empty()` to skip the element and request another one for the same downstream demand.
+
+Returning `null` or `Some(null)` raises a `NullPointerException`. By default this and other non-fatal
+mapping errors fail the stream. With `Resume` or `Restart` supervision, the operator skips the failing element.
 
 ## Examples
 
@@ -39,7 +43,7 @@ Scala
 
 @@@div { .callout }
 
-**emits** when the mapping function returns an element present
+**emits** when the mapping function returns a non-empty result
 
 **backpressures** when downstream backpressures
 

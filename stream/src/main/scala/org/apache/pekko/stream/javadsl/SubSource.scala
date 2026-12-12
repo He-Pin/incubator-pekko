@@ -30,8 +30,7 @@ import pekko.NotUsed
 import pekko.event.{ LogMarker, LoggingAdapter, MarkerLoggingAdapter }
 import pekko.japi.{ Pair, function }
 import pekko.stream._
-import pekko.stream.impl.Stages.DefaultAttributes
-import pekko.stream.impl.fusing.{ StatefulMapConcat, ZipWithIndexJava }
+import pekko.stream.impl.fusing.{ MapOptional, StatefulMapConcat, ZipWithIndexJava }
 import pekko.util.ConstantFun
 
 /**
@@ -147,10 +146,11 @@ final class SubSource[Out, Mat](
   /**
    * Transform each input element into an `Optional` of output element.
    * If the mapping function returns `Optional.empty()`, the element is filtered out.
+   * Returning `null` raises a `NullPointerException` subject to supervision.
    *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute.
    *
-   * '''Emits when''' the mapping function returns `Optional`
+   * '''Emits when''' the mapping function returns a non-empty `Optional`
    *
    * '''Backpressures when''' downstream backpressures
    *
@@ -161,9 +161,7 @@ final class SubSource[Out, Mat](
    * @since 1.3.0
    */
   def mapOption[T](f: function.Function[? >: Out, ? <: Optional[? <: T]]): SubSource[T, Mat] =
-    new SubSource(delegate.map(f(_)).collect {
-      case e if e.isPresent => e.get()
-    }.addAttributes(DefaultAttributes.mapOption))
+    new SubSource(delegate.via(new MapOptional[Out, T](f)))
 
   /**
    * This is a simplified version of `wireTap(Sink)` that takes only a simple procedure.

@@ -38,8 +38,7 @@ import pekko.event.{ LogMarker, LoggingAdapter, MarkerLoggingAdapter }
 import pekko.japi.Pair
 import pekko.japi.function
 import pekko.japi.function.Creator
-import pekko.stream.impl.Stages.DefaultAttributes
-import pekko.stream.impl.fusing.{ StatefulMapConcat, ZipWithIndexJava }
+import pekko.stream.impl.fusing.{ MapOptional, StatefulMapConcat, ZipWithIndexJava }
 import pekko.stream.{ javadsl, _ }
 import pekko.util.ConstantFun
 import pekko.util.Timeout
@@ -703,10 +702,11 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
   /**
    * Transform each input element into an `Optional` of output element.
    * If the mapping function returns `Optional.empty()`, the element is filtered out.
+   * Returning `null` raises a `NullPointerException` subject to supervision.
    *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute.
    *
-   * '''Emits when''' the mapping function returns `Optional`
+   * '''Emits when''' the mapping function returns a non-empty `Optional`
    *
    * '''Backpressures when''' downstream backpressures
    *
@@ -717,9 +717,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * @since 1.3.0
    */
   def mapOption[T](f: function.Function[? >: Out, ? <: Optional[? <: T]]): javadsl.Flow[In, T, Mat] =
-    new Flow(delegate.map(f(_)).collect {
-      case e if e.isPresent => e.get()
-    }.addAttributes(DefaultAttributes.mapOption))
+    new Flow(delegate.via(new MapOptional[Out, T](f)))
 
   /**
    * This is a simplified version of `wireTap(Sink)` that takes only a simple procedure.

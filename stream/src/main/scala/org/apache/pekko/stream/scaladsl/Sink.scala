@@ -26,7 +26,7 @@ import pekko.annotation.InternalApi
 import pekko.stream._
 import pekko.stream.impl.Stages.DefaultAttributes
 import pekko.stream.impl._
-import pekko.stream.impl.fusing.{ CountSink, GraphStages, SourceSink, WatchedSink }
+import pekko.stream.impl.fusing.{ CountSink, GraphStages, SourceSink, WatchedGraph }
 import pekko.stream.stage._
 import pekko.{ Done, NotUsed, util }
 
@@ -112,7 +112,7 @@ final class Sink[-In, +Mat](override val traversalBuilder: LinearTraversalBuilde
    * @since 2.1.0
    */
   def watchTermination[Mat2](matF: (Mat, Future[Done]) => Mat2): Sink[In, Mat2] =
-    WatchedSink(this, matF)
+    WatchedGraph(this, matF)
 
   /**
    * Replace the attributes of this [[Sink]] with the given ones. If this Sink is a composite

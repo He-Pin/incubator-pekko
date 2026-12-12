@@ -361,7 +361,9 @@ package org.apache.pekko.stream
  *  slots local to the island, delegating then the local wiring to [[org.apache.pekko.stream.impl.PhaseIsland]] implementations.
  *  For example the [[org.apache.pekko.stream.impl.GraphStageIsland]] sees only a contiguous slot-space and hence it can directly
  *  construct the array for the interpreter. It is not aware of the presence of other islands or how it is represented
- *  in the global slot-space.
+ *  in the global slot-space. Each island allocates its logic array when the first stage or boundary is
+ *  attached and its connection storage when the first slot is wired. Boundaries and the interpreter
+ *  share a single shell, created on first use.
  *
  *  == Materialization ==
  *

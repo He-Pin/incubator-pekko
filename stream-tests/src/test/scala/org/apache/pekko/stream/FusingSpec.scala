@@ -19,14 +19,19 @@ import scala.concurrent.{ Await, Future, Promise }
 import org.apache.pekko
 import pekko.Done
 import pekko.stream.QueueOfferResult
+import pekko.stream.impl.GraphStageIsland
+import pekko.stream.impl.PhasedFusingActorMaterializer
 import pekko.stream.impl.UnfoldResourceSource
 import pekko.stream.impl.fusing.GraphInterpreter
+import pekko.stream.impl.fusing.GraphInterpreterShell
+import pekko.stream.impl.fusing.GraphStageModule
 import pekko.stream.scaladsl._
 import pekko.stream.stage.{ GraphStage, GraphStageLogic, GraphStageWithMaterializedValue, OutHandler }
 import pekko.stream.testkit.StreamSpec
 import pekko.stream.testkit.TestPublisher
 import pekko.stream.testkit.Utils.TE
 import pekko.stream.testkit.scaladsl.TestSink
+import pekko.util.OptionVal
 
 class FusingSpec extends StreamSpec {
 
@@ -37,6 +42,51 @@ class FusingSpec extends StreamSpec {
   }
 
   val snitchFlow = Flow[Int].map(x => { testActor ! actorRunningStage; x }).async
+
+  "GraphStageIsland" must {
+    val mat = SystemMaterializer(system).materializer.asInstanceOf[PhasedFusingActorMaterializer]
+
+    "validate the input buffer before deferring shell construction" in {
+      val error = intercept[IllegalStateException] {
+        new GraphStageIsland(Attributes.none, mat, "invalid", OptionVal.None)
+      }
+      error.getMessage should include("InputBuffer")
+    }
+
+    "retain connections when growing directly to a higher slot" in {
+      val island = new GraphStageIsland(mat.defaultAttributes, mat, "slots", OptionVal.None)
+      val first = island.conn(0)
+      val high = island.conn(64)
+      (island.conn(0) should be).theSameInstanceAs(first)
+      (island.conn(64) should be).theSameInstanceAs(high)
+      island.conn(1) should not be theSameInstanceAs(high)
+    }
+
+    "preserve zero-port stages in order across growth and reuse one shell" in {
+      val seen = Vector.newBuilder[GraphInterpreterShell]
+      val island = new GraphStageIsland(mat.defaultAttributes, mat, "closed",
+        OptionVal.Some { shell =>
+          seen += shell
+          system.deadLetters
+        })
+      val stage = new GraphStage[ClosedShape] {
+        override val shape: ClosedShape = ClosedShape
+        override def createLogic(attributes: Attributes): GraphStageLogic = new GraphStageLogic(shape) {}
+      }
+      val module = GraphStageModule(stage.shape, mat.defaultAttributes, stage)
+      val logics = Vector.fill(17)(island.materializeAtomic(module, mat.defaultAttributes)._1)
+      val shell = island.shell
+      island.onIslandReady()
+      seen.result() shouldBe Seq(shell)
+      shell.logics.toVector shouldBe logics
+      logics.map(_.stageId) shouldBe logics.indices
+    }
+
+    "wire and run a chain spanning several storage expansions and async boundaries" in {
+      val chain = (1 to 40).foldLeft(Flow[Int])((flow, _) => flow.map(_ + 1))
+      Source(1 to 5).async.via(chain).async.runWith(Sink.seq).futureValue shouldBe (41 to 45)
+    }
+  }
 
   "SubFusingActorMaterializer" must {
 

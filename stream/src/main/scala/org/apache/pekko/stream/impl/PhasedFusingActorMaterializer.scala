@@ -712,8 +712,11 @@ private final case class SavedIslandData(
  */
 @InternalApi
 private[pekko] object GraphStageIsland {
-  // used as a type hint when creating the array of logics
   private final val emptyLogicArray = Array.empty[GraphStageLogic]
+  private final val emptyConnections = Array.empty[Connection]
+  // Keep small islands compact, then grow to the former starting capacity before doubling.
+  private def capacity(current: Int, required: Int): Int =
+    math.max(required, if (current == 0) 4 else math.max(16, current * 2))
 }
 
 /**
@@ -725,14 +728,25 @@ private[pekko] object GraphStageIsland {
     islandName: String,
     subflowFuser: OptionVal[GraphInterpreterShell => ActorRef])
     extends PhaseIsland[GraphStageLogic] {
-  private val logics = new util.ArrayList[GraphStageLogic](16)
+  // Shell construction used to validate this before any wiring or publisher subscriptions.
+  locally { val _ = effectiveAttributes.getMandatoryAttribute(classOf[InputBuffer]) }
 
-  private var connections = new Array[Connection](16)
+  private var logics = GraphStageIsland.emptyLogicArray
+  private var logicCount = 0
+  private var connections = GraphStageIsland.emptyConnections
   private var maxConnections = 0
   private var outConnections: java.util.ArrayList[Connection] = _
   private var fullIslandName: OptionVal[String] = OptionVal.None
 
-  val shell = new GraphInterpreterShell(connections = null, logics = null, effectiveAttributes, materializer)
+  lazy val shell = new GraphInterpreterShell(connections = null, logics = null, effectiveAttributes, materializer)
+
+  private def addLogic(logic: GraphStageLogic): Unit = {
+    if (logicCount == logics.length)
+      logics = java.util.Arrays.copyOf(logics, GraphStageIsland.capacity(logics.length, logicCount + 1))
+    logic.stageId = logicCount
+    logics(logicCount) = logic
+    logicCount += 1
+  }
 
   override def name: String = "Fusing GraphStages phase"
 
@@ -744,8 +758,7 @@ private[pekko] object GraphStageIsland {
     val logic = matAndLogic._1
     logic.originalStage = OptionVal.Some(stage)
     logic.attributes = attributes
-    logics.add(logic)
-    logic.stageId = logics.size() - 1
+    addLogic(logic)
     fullIslandName match {
       case OptionVal.None => fullIslandName = OptionVal.Some(islandName + "-" + logic.attributes.nameForActorRef())
       case _              => // already set
@@ -755,9 +768,8 @@ private[pekko] object GraphStageIsland {
 
   def conn(slot: Int): Connection = {
     maxConnections = math.max(slot, maxConnections)
-    if (maxConnections >= connections.length) {
-      connections = java.util.Arrays.copyOf(connections, connections.length * 2)
-    }
+    if (maxConnections >= connections.length)
+      connections = java.util.Arrays.copyOf(connections, GraphStageIsland.capacity(connections.length, slot + 1))
     val c = connections(slot)
     if (c ne null) c
     else {
@@ -794,8 +806,7 @@ private[pekko] object GraphStageIsland {
 
   override def createPublisher(out: OutPort, logic: GraphStageLogic): Publisher[Any] = {
     val boundary = new ActorOutputBoundary(shell, out.toString)
-    logics.add(boundary)
-    boundary.stageId = logics.size() - 1
+    addLogic(boundary)
     boundary.attributes = logic.attributes.and(DefaultAttributes.outputBoundary)
 
     val connection = outConn()
@@ -817,8 +828,7 @@ private[pekko] object GraphStageIsland {
     val bufferSize = connection.inOwner.attributes.mandatoryAttribute[InputBuffer].max
     val boundary =
       new BatchingActorInputBoundary(bufferSize, shell, publisher, "publisher.in")
-    logics.add(boundary)
-    boundary.stageId = logics.size() - 1
+    addLogic(boundary)
     boundary.attributes = connection.inOwner.attributes.and(DefaultAttributes.inputBoundary)
 
     boundary.portToConn(boundary.out.id + boundary.inCount) = connection
@@ -846,7 +856,8 @@ private[pekko] object GraphStageIsland {
     outConnections = null
 
     shell.connections = finalConnections
-    shell.logics = logics.toArray(GraphStageIsland.emptyLogicArray)
+    // A full array already has the exact size, and any further append would grow it first.
+    shell.logics = if (logicCount == logics.length) logics else java.util.Arrays.copyOf(logics, logicCount)
 
     subflowFuser match {
       case OptionVal.Some(fuseIntoExistingInterpreter) =>

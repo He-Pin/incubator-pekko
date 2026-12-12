@@ -1,0 +1,75 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements. See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License. You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+Lean (version 4.36.0, x86_64-unknown-linux-gnu, commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9, Release)
+$ lean -j1 -DwarningAsError=true TlsSelection.lean
+exit status 0
+# 9 theorem declarations, #print axioms on a temporary copy
+'TlsSelection.changedExactly' depends on axioms: [propext]
+'TlsSelection.defaultIsGraph' depends on axioms: [propext]
+'TlsSelection.propertyWins' depends on axioms: [propext]
+'TlsSelection.blankIgnored' depends on axioms: [propext]
+'TlsSelection.environmentWins' depends on axioms: [propext]
+'TlsSelection.appWins' depends on axioms: [propext, Quot.sound]
+'TlsSelection.stableStep' depends on axioms: [propext]
+'TlsSelection.stable' depends on axioms: [propext]
+'TlsSelection.firstReadWins' depends on axioms: [propext]
+
+Apalache 0.63.0 (build 67b8ec6)
+
+# TlsSelection.cfg
+> Set the transition predicate to Next
+> Set an invariant to Safe
+The outcome is: NoError
+Checker reports no error up to computation length 5
+EXITCODE: OK
+
+# OldReference = TRUE
+> Set the transition predicate to Next
+> Set an invariant to Safe
+State 1: state invariant 1 violated.
+The outcome is: Error
+EXITCODE: ERROR (12)
+State 1 (ITF excerpt) {"IgnoreLegacy":false,"OldFallback":false,"OldReference":true,"ReadAgain":false,"app":0,"atFirstRead":1,"cache":3,"enabled":false,"env":2,"java":0,"prop":1,"scala":3}
+
+# OldFallback = TRUE
+> Set the transition predicate to Next
+> Set an invariant to Safe
+State 1: state invariant 1 violated.
+The outcome is: Error
+EXITCODE: ERROR (12)
+State 1 (ITF excerpt) {"IgnoreLegacy":false,"OldFallback":true,"OldReference":false,"ReadAgain":false,"app":5,"atFirstRead":1,"cache":3,"enabled":false,"env":4,"java":0,"prop":1,"scala":3}
+
+# IgnoreLegacy = TRUE
+> Set the transition predicate to Next
+> Set an invariant to Safe
+State 1: state invariant 1 violated.
+The outcome is: Error
+EXITCODE: ERROR (12)
+State 1 (ITF excerpt) {"IgnoreLegacy":true,"OldFallback":false,"OldReference":false,"ReadAgain":false,"app":0,"atFirstRead":3,"cache":4,"enabled":true,"env":4,"java":0,"prop":3,"scala":4}
+
+# ReadAgain = TRUE
+> Set the transition predicate to Next
+> Set an invariant to Safe
+State 3: state invariant 1 violated.
+The outcome is: Error
+EXITCODE: ERROR (12)
+State 3 (ITF excerpt) {"IgnoreLegacy":false,"OldFallback":false,"OldReference":false,"ReadAgain":true,"app":0,"atFirstRead":2,"cache":4,"enabled":true,"env":4,"java":0,"prop":0,"scala":4}
+
+# TLC
+TLC2 Version 2026.12.12.203546
+Model checking completed. No error has been found.
+22600 states generated, 3200 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 4.

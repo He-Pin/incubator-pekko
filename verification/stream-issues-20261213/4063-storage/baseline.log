@@ -1,0 +1,23 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements. See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License. You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+size=0 median=352 bytes samples=List(352, 352, 352, 352, 352)
+size=1 median=888 bytes samples=List(888, 888, 888, 888, 888)
+size=2 median=1168 bytes samples=List(1168, 1168, 1168, 1168, 1168)
+size=4 median=1744 bytes samples=List(1744, 1744, 1744, 1744, 1744)
+size=5 median=2040 bytes samples=List(2040, 2040, 2040, 2040, 2040)
+size=8 median=2896 bytes samples=List(2896, 2896, 2896, 2896, 2896)
+size=16 median=5200 bytes samples=List(5200, 5200, 5200, 5200, 5200)
+size=32 median=10224 bytes samples=List(10224, 10224, 10224, 10224, 10224)

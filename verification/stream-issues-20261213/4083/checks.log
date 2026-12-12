@@ -1,0 +1,39 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements. See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License. You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+Lean (version 4.36.0, x86_64-unknown-linux-gnu, commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9, Release)
+$ lean -j1 -DwarningAsError=true MapOption.lean
+exit status 0
+# 3 theorem declarations, #print axioms on a temporary copy
+'MapOption.output_order' depends on axioms: [propext]
+'MapOption.stops_exactly_on_error' depends on axioms: [propext]
+'MapOption.all_reachable_traces' depends on axioms: [propext, Quot.sound]
+
+Apalache 0.63.0 (build 67b8ec6)
+
+# --next=Next
+> Set the transition predicate to Next
+> Set an invariant to Inv
+The outcome is: NoError
+Checker reports no error up to computation length 12
+EXITCODE: OK
+
+# --next=BadNext
+> Set the transition predicate to BadNext
+> Set an invariant to Inv
+State 2: state invariant 1 violated.
+The outcome is: Error
+EXITCODE: ERROR (12)
+State 2 (ITF excerpt) {"active":true,"demand":true,"emitted":[0],"history":[0],"requests":1}

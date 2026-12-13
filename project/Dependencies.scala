@@ -331,6 +331,8 @@ object Dependencies {
     Provided.levelDB,
     Provided.levelDBNative)
 
+  lazy val persistenceH2Tests = l += "com.h2database" % "h2" % "2.5.252" % Test
+
   lazy val persistenceTestKit = l ++= Seq(
     jspecify,
     TestDependencies.scalatest,

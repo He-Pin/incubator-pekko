@@ -126,7 +126,8 @@ public class CompositionDocTest extends AbstractJavaTest {
   public void transformFlowBeforeRunning() throws Exception {
     // #flow-helper-use
     final Flow<String, String, NotUsed> trimmed = Flow.of(String.class).map(String::trim);
-    final Flow<String, Integer, NotUsed> lengths = nonEmptyLengths(trimmed);
+    final Flow<String, Integer, NotUsed> lengths =
+        trimmed.transform(CompositionDocTest::nonEmptyLengths);
     final CompletionStage<List<Integer>> result =
         Source.from(List.of(" red ", "  ", "blue")).via(lengths).runWith(Sink.seq(), system);
     // #flow-helper-use
@@ -134,7 +135,7 @@ public class CompositionDocTest extends AbstractJavaTest {
 
     final Object marker = new Object();
     final Flow<String, Integer, Object> marked =
-        nonEmptyLengths(trimmed.mapMaterializedValue(ignored -> marker));
+        trimmed.mapMaterializedValue(ignored -> marker).transform(flow -> nonEmptyLengths(flow));
     final Pair<Object, CompletionStage<List<Integer>>> run =
         Source.single(" green ")
             .viaMat(marked, Keep.right())

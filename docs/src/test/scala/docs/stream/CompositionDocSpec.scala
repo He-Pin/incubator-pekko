@@ -95,13 +95,13 @@ class CompositionDocSpec extends PekkoSpec {
 
     // #flow-helper-use
     val trimmed = Flow[String].map(_.trim)
-    val lengths = nonEmptyLengths(trimmed)
+    val lengths = trimmed.transform(nonEmptyLengths)
     val result = Source(List(" red ", "  ", "blue")).via(lengths).runWith(Sink.seq)
     // #flow-helper-use
     result.futureValue shouldBe Seq(3, 4)
 
     val marker = new Object
-    val marked = nonEmptyLengths(trimmed.mapMaterializedValue(_ => marker))
+    val marked = trimmed.mapMaterializedValue(_ => marker).transform(flow => nonEmptyLengths(flow))
     val (kept, values) = Source.single(" green ").viaMat(marked)(Keep.right).toMat(Sink.seq)(Keep.both).run()
     assert(kept eq marker)
     values.futureValue shouldBe Seq(5)

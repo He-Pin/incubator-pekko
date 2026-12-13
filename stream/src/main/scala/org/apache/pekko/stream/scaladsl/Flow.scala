@@ -80,6 +80,18 @@ final class Flow[-In, +Out, +Mat](
 
   private[stream] def isIdentity: Boolean = this.traversalBuilder eq Flow.identityTraversalBuilder
 
+  /**
+   * Apply `f` to this flow once, when `transform` is called, and return the resulting flow directly.
+   * The input type stays the same. The returned flow determines the output and materialized value.
+   *
+   * Unlike `map`, this does not run `f` for each element. Materializing the result does not run `f`
+   * again. This method adds no stream stage of its own.
+   *
+   * @since 2.1.0
+   */
+  def transform[Out2, Mat2](f: Flow[In, Out, Mat] => ReprMat[Out2, Mat2]): Flow[In, Out2, Mat2] =
+    f(this)
+
   override def via[T, Mat2](flow: Graph[FlowShape[Out, T], Mat2]): Repr[T] = viaMat(flow)(Keep.left)
 
   override def viaMat[T, Mat2, Mat3](flow: Graph[FlowShape[Out, T], Mat2])(

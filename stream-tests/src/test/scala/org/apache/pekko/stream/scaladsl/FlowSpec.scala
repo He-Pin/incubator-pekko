@@ -78,6 +78,36 @@ class FlowSpec extends StreamSpec(ConfigFactory.parseString("""
 
   "A Flow" must {
 
+    "transform the blueprint once and use the returned flow for every materialization" in {
+      val base = Flow[Int].map(i => s"n=$i")
+      base.transform(flow => flow) shouldBe theSameInstanceAs(base)
+
+      val marker = new Object
+      val materializations = new AtomicLong
+      val replacement = base.map(_.length).mapMaterializedValue { _ =>
+        materializations.incrementAndGet()
+        marker
+      }
+      val calls = new AtomicLong
+      val transformed = base.transform { flow =>
+        flow shouldBe theSameInstanceAs(base)
+        calls.incrementAndGet()
+        replacement
+      }
+
+      calls.get() shouldBe 1L
+      transformed shouldBe theSameInstanceAs(replacement)
+      val graph = Source(List(2, 10)).viaMat(transformed)(Keep.right).toMat(Sink.seq)(Keep.both)
+      materializations.get() shouldBe 0L
+      for (run <- 1L to 2L) {
+        val (mat, lengths) = graph.run()
+        materializations.get() shouldBe run
+        mat shouldBe theSameInstanceAs(marker)
+        lengths.futureValue shouldBe Seq(3, 4)
+      }
+      calls.get() shouldBe 1L
+    }
+
     for ((name, op) <- List("identity" -> identity, "identity2" -> identity2); n <- List(1, 2, 4)) {
       s"request initial elements from upstream ($name, $n)" in {
         new ChainSetup(withInputBuffer(n, n)(op), settings, toPublisher) {

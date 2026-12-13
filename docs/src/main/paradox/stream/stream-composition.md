@@ -137,8 +137,17 @@ Scala
 Java
 :   @@snip [CompositionDocTest.java](/docs/src/test/java/jdocs/stream/CompositionDocTest.java) { #flow-helper }
 
-You call `nonEmptyLengths` when building the graph, not once per element. When the stream runs,
-it trims each string before filtering out empty strings. The result is `[3, 4]`.
+Since 2.1.0, you can use `transform` to call the helper without breaking the chain. This is
+equivalent to `nonEmptyLengths(trimmed)`. The helper runs once when you build the graph, not
+on each materialization or for each element. The returned flow keeps the same input type but
+can change the output type and materialized value.
+
+Mutable state captured by the returned flow can be shared across runs. For fresh state on each
+materialization, create it inside a factory such as the one passed to `statefulMapConcat`.
+
+In the Java example, `CompositionDocTest` is the class that defines the helper. You can also write
+`trimmed.transform(flow -> nonEmptyLengths(flow))`. When the stream runs, it trims each string
+before filtering out empty strings. The result is `[3, 4]`.
 
 Scala
 :   @@snip [CompositionDocSpec.scala](/docs/src/test/scala/docs/stream/CompositionDocSpec.scala) { #flow-helper-use }

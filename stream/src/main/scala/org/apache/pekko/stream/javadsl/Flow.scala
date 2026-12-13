@@ -399,6 +399,19 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
   def asScala: scaladsl.Flow[In, Out, Mat] = delegate
 
   /**
+   * Apply `f` to this flow once, when `transform` is called, and return the resulting flow directly.
+   * The input type stays the same. The returned flow determines the output and materialized value.
+   *
+   * Unlike `map`, this does not run `f` for each element. Materializing the result does not run `f`
+   * again. This method adds no stream stage of its own.
+   *
+   * @since 2.1.0
+   */
+  def transform[Out2, Mat2](
+      f: function.Function[? >: Flow[In, Out, Mat], ? <: Flow[In, Out2, Mat2]]): Flow[In, Out2, Mat2] =
+    f(this)
+
+  /**
    * Transform only the materialized value of this Flow, leaving all other properties as they were.
    */
   def mapMaterializedValue[Mat2](f: function.Function[? >: Mat, ? <: Mat2]): Flow[In, Out, Mat2] =

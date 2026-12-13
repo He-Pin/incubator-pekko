@@ -79,6 +79,45 @@ public class FlowTest extends StreamTestJupiter {
   }
 
   @Test
+  public void transformShouldApplyOnceAndReturnTheSuppliedFlow() throws Exception {
+    final Flow<Integer, String, NotUsed> base = Flow.of(Integer.class).map(i -> "n=" + i);
+    assertSame(base, base.transform(flow -> flow));
+
+    final Object marker = new Object();
+    final AtomicInteger materializations = new AtomicInteger();
+    final Flow<Integer, Integer, Object> replacement =
+        base.map(String::length)
+            .mapMaterializedValue(
+                ignored -> {
+                  materializations.incrementAndGet();
+                  return marker;
+                });
+    final AtomicInteger calls = new AtomicInteger();
+    final Flow<Integer, Integer, Object> transformed =
+        base.transform(
+            flow -> {
+              assertSame(base, flow);
+              calls.incrementAndGet();
+              return replacement;
+            });
+
+    assertEquals(1, calls.get());
+    assertSame(replacement, transformed);
+    final RunnableGraph<Pair<Object, CompletionStage<List<Integer>>>> graph =
+        Source.from(List.of(2, 10))
+            .viaMat(transformed, Keep.right())
+            .toMat(Sink.seq(), Keep.both());
+    assertEquals(0, materializations.get());
+    for (int i = 1; i <= 2; i++) {
+      final Pair<Object, CompletionStage<List<Integer>>> run = graph.run(system);
+      assertEquals(i, materializations.get());
+      assertSame(marker, run.first());
+      assertEquals(List.of(3, 4), run.second().toCompletableFuture().get(3, TimeUnit.SECONDS));
+    }
+    assertEquals(1, calls.get());
+  }
+
+  @Test
   public void mustBeAbleToUseSimpleOperators() {
     final TestKit probe = new TestKit(system);
     final String[] lookup = {"a", "b", "c", "d", "e", "f"};

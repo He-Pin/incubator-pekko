@@ -331,6 +331,10 @@ object Dependencies {
     Provided.levelDB,
     Provided.levelDBNative)
 
+  lazy val persistenceRocksdb = l ++= Seq(
+    "org.rocksdb" % "rocksdbjni" % "11.14.0",
+    TestDependencies.scalatest)
+
   lazy val persistenceTestKit = l ++= Seq(
     jspecify,
     TestDependencies.scalatest,

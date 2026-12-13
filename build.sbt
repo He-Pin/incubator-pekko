@@ -345,6 +345,14 @@ lazy val persistenceTck = pekkoModule("persistence-tck")
   // .settings(OSGi.persistenceTck) TODO: we do need to export this as OSGi bundle too?
   .settings(Test / fork := true)
 
+// Opt-in comparison only; not aggregated or published.
+lazy val persistenceH2Tests = pekkoModule("persistence-h2-tests")
+  .dependsOn(persistenceTck % "test->compile;test->test")
+  .settings(Dependencies.persistenceH2Tests)
+  .settings(Test / fork := true)
+  .enablePlugins(NoPublish)
+  .disablePlugins(MimaPlugin)
+
 lazy val persistenceTestkit = pekkoModule("persistence-testkit")
   .dependsOn(
     persistenceTyped % "compile->compile;provided->provided;test->test",

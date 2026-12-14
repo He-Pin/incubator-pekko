@@ -14,14 +14,12 @@
 package org.apache.pekko.stream.impl.fusing
 
 import org.apache.pekko
-import pekko.Done
-import pekko.stream.{ Attributes, Inlet, Shape, SinkShape }
 import pekko.stream.scaladsl.{ Balance, Broadcast, Merge, Zip }
-import pekko.stream.stage.{ GraphStage, GraphStageLogic, GraphStageWithMaterializedValue, InHandler }
 import pekko.stream.testkit.StreamSpec
 
 class GraphInterpreterSpec extends StreamSpec with GraphInterpreterSpecKit {
   import GraphStages._
+  import pekko.Done
 
   "GraphInterpreter" must {
 
@@ -473,6 +471,9 @@ class GraphInterpreterSpec extends StreamSpec with GraphInterpreterSpecKit {
 
     for (eventLimited <- List(false, true)) {
       s"release watched stage references after an async self-stop (event limited: $eventLimited)" in new TestSetup {
+        import pekko.stream.{ Attributes, Inlet, Shape, SinkShape }
+        import pekko.stream.stage.{ GraphStage, GraphStageLogic, GraphStageWithMaterializedValue, InHandler }
+
         val source = new UpstreamProbe[Int]("source")
         var inner: GraphStageLogic = null
         val stage: GraphStage[SinkShape[Int]] = new GraphStage[SinkShape[Int]] {

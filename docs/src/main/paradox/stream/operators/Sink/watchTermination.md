@@ -64,6 +64,9 @@ after that hook returns.
 The interpreter still attempts internal cleanup if `postStop` throws a non-fatal exception, and
 reports the failure after the cleanup attempt.
 
+To wait for cleanup in the source and intermediate stages as well, use
+@ref[RunnableGraph.watchTermination](../RunnableGraph/watchTermination.md).
+
 ## Examples
 
 This overload of `Sink.combine` discards the materialized values of both branches. Use

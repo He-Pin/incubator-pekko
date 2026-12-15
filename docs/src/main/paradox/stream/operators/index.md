@@ -336,6 +336,7 @@ There is a number of fan-out operators for which currently no 'fluent' is API av
 |--|--|--|
 |Source/Flow|<a name="monitor"></a>@ref[monitor](Source-or-Flow/monitor.md)|Materializes to a `FlowMonitor` that monitors messages flowing through or completion of the operators.|
 |Source/Flow|<a name="watchtermination"></a>@ref[watchTermination](Source-or-Flow/watchTermination.md)|Materializes to a @scala[`Future`] @java[`CompletionStage`] that will be completed with Done or failed depending whether the upstream of the operator has been completed or failed.|
+|RunnableGraph|<a name="runnablegraph-watchtermination"></a>@ref[watchTermination](RunnableGraph/watchTermination.md)|Waits for every stage in a closed graph to finish synchronous cleanup, including stages across asynchronous boundaries.|
 
 ## Actor interop operators
 
@@ -619,6 +620,7 @@ For more background see the @ref[Error Handling in Streams](../stream-error.md) 
 * [watch](Source-or-Flow/watch.md)
 * [watchTermination](Source-or-Flow/watchTermination.md)
 * [watchTermination](Sink/watchTermination.md)
+* [watchTermination](RunnableGraph/watchTermination.md)
 * [wireTap](Source-or-Flow/wireTap.md)
 * [withBackoff](RestartSource/withBackoff.md)
 * [withBackoff](RestartFlow/withBackoff.md)

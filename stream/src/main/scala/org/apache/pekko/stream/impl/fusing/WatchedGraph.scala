@@ -24,24 +24,49 @@ import org.apache.pekko.{ Done, NotUsed }
 import org.apache.pekko.annotation.InternalApi
 import org.apache.pekko.stream._
 import org.apache.pekko.stream.impl._
-import org.apache.pekko.stream.scaladsl.Sink
+import org.apache.pekko.stream.scaladsl.{ RunnableGraph, Sink }
 import org.apache.pekko.stream.stage._
 import org.apache.pekko.util.OptionVal
 
 /**
  * INTERNAL API
  *
- * Observes all stages in the sink, including cancellation and separate async islands.
+ * Observes all static stages in a sink or closed graph, including separate async islands.
  * The materialized-value stack is local to each traversal, so failed, concurrent and
  * reentrant materializations never share a tracker.
  */
-@InternalApi private[pekko] object WatchedSink {
+@InternalApi private[pekko] object WatchedGraph {
 
   def apply[In, Mat, Mat2](sink: Sink[In, Mat], matF: (Mat, Future[Done]) => Mat2): Sink[In, Mat2] = {
     val builder = sink.traversalBuilder
-    // A sink has no unwired outputs, so its entire graph is in traversalSoFar.
+    val result = watch(builder.traversalSoFar, "Sink.watchTermination", matF)
+    // Composite sinks enter islands in the traversal above. A standalone Sink.cancelled
+    // (also used by empty Sink.combine) carries its island on the builder instead.
+    // Both must use the GraphStage materializer; all other SinkModules were rejected.
+    val islandTag = builder.islandTag match {
+      case OptionVal.Some(SinkModuleIslandTag) => OptionVal.Some(GraphStageTag)
+      case other                               => other
+    }
+    new Sink(builder.copy(traversalSoFar = result, islandTag = islandTag), sink.shape)
+  }
+
+  def apply[Mat, Mat2](graph: RunnableGraph[Mat], matF: (Mat, Future[Done]) => Mat2): RunnableGraph[Mat2] = {
+    def rewrite(t: Traversal): Traversal = watch(t, "RunnableGraph.watchTermination", matF)
+
+    // GraphDSL completes its composite builder as soon as the last outlet is wired.
+    // Rewrite only the inner traversal so that outer attributes remain replaceable
+    // and an existing top-level async boundary is preserved exactly once.
+    val watched = graph.traversalBuilder match {
+      case b: LinearTraversalBuilder if b.isTraversalComplete => b.copy(traversalSoFar = rewrite(b.traversalSoFar))
+      case b: CompletedTraversalBuilder                       => b.copy(traversalSoFar = rewrite(b.traversalSoFar))
+      case _                                                  => throw new IllegalArgumentException("RunnableGraph.watchTermination requires a closed graph")
+    }
+    RunnableGraph(watched)
+  }
+
+  private def watch[Mat, Mat2](original: Traversal, operator: String, matF: (Mat, Future[Done]) => Mat2): Traversal = {
     val steps = Vector.newBuilder[Traversal]
-    var pending = List(builder.traversalSoFar)
+    var pending = List(original)
     while (pending.nonEmpty) {
       val step = pending.head
       pending = pending.tail
@@ -62,10 +87,12 @@ import org.apache.pekko.util.OptionVal
       case MaterializeAtomic(_: GraphStageModule[?, ?], _) => true
       case MaterializeAtomic(other, _)                     =>
         throw new IllegalArgumentException(
-          s"Sink.watchTermination requires GraphStages or Sink.cancelled, but [$sink] contains [$other].")
+          s"$operator requires GraphStages or Sink.cancelled, but found [$other].")
       case _ => false
     }
-    require(stageCount > 0, "Sink.watchTermination requires at least one GraphStage")
+    // An empty GraphDSL graph can still transform its materialized value.
+    if (stageCount == 0)
+      return original.concat(Transform((value: Any) => matF(value.asInstanceOf[Mat], Future.successful(Done))))
 
     // Keep the original materialized-value stack inside a single traversal-local value.
     // Each atomic stage adds its original value to that stack and joins the same tracker.
@@ -94,18 +121,10 @@ import org.apache.pekko.util.OptionVal
         })
       case (acc, other) => acc.concat(other)
     }
-    val result = traversal.concat(Transform { (value: Any) =>
+    traversal.concat(Transform { (value: Any) =>
       val materialization = value.asInstanceOf[Materialization]
       matF(materialization.values.removeLast().asInstanceOf[Mat], materialization.tracker.future)
     })
-    // Composite sinks enter islands in the traversal above. A standalone Sink.cancelled
-    // (also used by empty Sink.combine) carries its island on the builder instead.
-    // Both must use the GraphStage materializer; all other SinkModules were rejected.
-    val islandTag = builder.islandTag match {
-      case OptionVal.Some(SinkModuleIslandTag) => OptionVal.Some(GraphStageTag)
-      case other                               => other
-    }
-    new Sink(builder.copy(traversalSoFar = result, islandTag = islandTag), sink.shape)
   }
 
   private final class CancelledSinkStage(override val shape: SinkShape[Any]) extends GraphStage[SinkShape[Any]] {
@@ -167,7 +186,7 @@ import org.apache.pekko.util.OptionVal
     (logic, (logic, innerMat))
   }
 
-  override def toString: String = s"WatchedSink($inner)"
+  override def toString: String = s"WatchedGraph($inner)"
 }
 
 /**
@@ -239,5 +258,5 @@ import org.apache.pekko.util.OptionVal
     if (pending ne null) pending.stageStopped(failure)
   }
 
-  override def toString: String = s"WatchedSink($inner)"
+  override def toString: String = s"WatchedGraph($inner)"
 }

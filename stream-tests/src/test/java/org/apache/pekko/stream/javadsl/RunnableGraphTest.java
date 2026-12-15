@@ -15,7 +15,13 @@ package org.apache.pekko.stream.javadsl;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import org.apache.pekko.Done;
 import org.apache.pekko.NotUsed;
+import org.apache.pekko.japi.Pair;
+import org.apache.pekko.japi.function.Function2;
 import org.apache.pekko.stream.StreamTestJupiter;
 import org.apache.pekko.stream.SystemMaterializer;
 import org.apache.pekko.testkit.PekkoJUnitJupiterActorSystemResource;
@@ -48,5 +54,54 @@ public class RunnableGraphTest extends StreamTestJupiter {
             .to(org.apache.pekko.stream.scaladsl.Sink.ignore());
     final RunnableGraph<NotUsed> javaRunnable = scalaRunnable.asJava();
     assertEquals(NotUsed.getInstance(), javaRunnable.run(system));
+  }
+
+  @Test
+  public void watchTerminationRetainsBothValuesAcrossBoundaries() throws Exception {
+    // #runnable-watch
+    final Pair<CompletionStage<Integer>, CompletionStage<Done>> result =
+        Source.single(42)
+            .async()
+            .toMat(Sink.<Integer>head(), Keep.right())
+            .watchTermination(Keep.both())
+            .run(system);
+    // #runnable-watch
+    assertEquals(42, result.first().toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertEquals(Done.done(), result.second().toCompletableFuture().get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
+  public void watchTerminationReportsRecoveredFailures() throws Exception {
+    final IllegalStateException failure = new IllegalStateException("recovered");
+    final Pair<CompletionStage<Integer>, CompletionStage<Done>> result =
+        Source.<Integer>failed(failure)
+            .recover(IllegalStateException.class, 42)
+            .toMat(Sink.<Integer>head(), Keep.right())
+            .watchTermination(Keep.both())
+            .run(system);
+    assertEquals(42, result.first().toCompletableFuture().get(3, TimeUnit.SECONDS));
+    final ExecutionException error =
+        assertThrows(
+            ExecutionException.class,
+            () -> result.second().toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertSame(failure, error.getCause());
+  }
+
+  @Test
+  public void watchTerminationHandlesCancellationAndWiderInputTypes() throws Exception {
+    final Function2<Object, Object, CompletionStage<Done>> observe =
+        (mat, done) -> {
+          assertSame(NotUsed.getInstance(), mat);
+          return ((CompletionStage<?>) done).thenApply(Done.class::cast);
+        };
+    final CompletionStage<Done> done =
+        Source.single(42).to(Sink.cancelled()).watchTermination(observe).run(system);
+    assertEquals(Done.done(), done.toCompletableFuture().get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
+  public void watchTerminationRejectsExternalReactiveStreamsModules() {
+    final RunnableGraph<?> graph = Source.<Integer>asSubscriber().to(Sink.ignore());
+    assertThrows(IllegalArgumentException.class, () -> graph.watchTermination(Keep.right()));
   }
 }

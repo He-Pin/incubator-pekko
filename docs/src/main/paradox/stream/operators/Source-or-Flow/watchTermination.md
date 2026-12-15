@@ -26,6 +26,8 @@ The operator otherwise passes through elements unchanged.
 
 To wait for the sink's own synchronous cleanup, including `postStop`, use
 @ref[Sink.watchTermination](../Sink/watchTermination.md).
+To include cleanup in the source and intermediate stages, use
+@ref[RunnableGraph.watchTermination](../RunnableGraph/watchTermination.md).
 
 ## Examples
 

@@ -801,6 +801,26 @@ final case class RunnableGraph[+Mat](override val traversalBuilder: TraversalBui
     copy(traversalBuilder.transformMat(f.asInstanceOf[Any => Any]))
 
   /**
+   * Combines this graph's materialized value with a `Future[Done]` that completes after every
+   * statically included stage has run `postStop` and internal cleanup, also across async boundaries.
+   * Use `Keep.both` to retain both values or `Keep.right` for termination alone.
+   *
+   * Calling `failStage` fails the watch even if a downstream stage recovers the error. Failing
+   * just an outlet with `fail(out, ex)` does not itself fail the watch. Failure cancellation,
+   * abrupt termination and cleanup failures also fail the watch. Ordinary cancellation succeeds.
+   * When several stages fail, the first failure reported to the watch wins after all stages stop.
+   * The watch does not inspect the graph's materialized result.
+   *
+   * Supports GraphStages and `Sink.cancelled`. Other modules, including external Reactive Streams
+   * adapters, cause an [[IllegalArgumentException]] when this method is called.
+   * Dynamically materialized children and asynchronous work outliving cleanup are not awaited.
+   *
+   * @since 2.1.0
+   */
+  def watchTermination[Mat2](matF: (Mat, Future[Done]) => Mat2): RunnableGraph[Mat2] =
+    WatchedGraph(this, matF)
+
+  /**
    * Run this flow and return the materialized instance from the flow.
    *
    * Note that the `ActorSystem` can be used as the implicit `materializer` parameter to use the

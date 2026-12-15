@@ -184,6 +184,8 @@ object StreamOperatorsIndexGenerator extends AutoPlugin {
           .map(_.replaceAll("Mat$", ""))
           .map(method => (element, method))
       } ++ List(
+        // RunnableGraph shares Flow.scala, so the file scan attributes its methods to Flow.
+        ("RunnableGraph", "watchTermination"),
         (noElement, "Partition"), (noElement, "MergeSequence"), (noElement, "Broadcast"), (noElement, "Balance"),
         (noElement, "Unzip"), (noElement, "UnzipWith"))
 
@@ -217,7 +219,9 @@ object StreamOperatorsIndexGenerator extends AutoPlugin {
             case (element, method, md, description) =>
               // Preserve the existing Source/Flow watchTermination fragment.
               val anchor =
-                if (element == "Sink" && method == "watchTermination") "sink-watchtermination" else method.toLowerCase
+                if (method == "watchTermination" && element != "Source/Flow")
+                  s"${element.toLowerCase}-watchtermination"
+                else method.toLowerCase
               s"""|$element|<a name="$anchor"></a>@ref[${methodToShow(method)}]($md)|$description|"""
           }
           .mkString("\n"))

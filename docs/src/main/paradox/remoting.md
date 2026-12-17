@@ -248,9 +248,12 @@ Serializability of all Props can be tested by setting the configuration item
 You can use asterisks as wildcard matches for the actor path sections, so you could specify:
 `/*/sampleActor` and that would match all `sampleActor` on that level in the hierarchy.
 You can also use wildcard in the last position to match all actors at a certain level:
-`/someParent/*`. Non-wildcard matches always have higher priority to match than wildcards, so:
-`/foo/bar` is considered **more specific** than `/foo/*` and only the highest priority match is used.
-Please note that it **cannot** be used to partially match section, like this: `/foo*/bar`, `/f*o/bar` etc.
+`/someParent/*`. Trailing suffix wildcards on a section are also supported, such as `/foo*/bar`
+or `/someParent/actor*`; when multiple suffix patterns match a section, the longest matching
+prefix wins. Exact non-wildcard matches and full-section `*` matches take precedence over suffix
+wildcards (so `/foo/bar` is **more specific** than `/foo/*`, which in turn takes precedence over
+`/foo*/bar`), and only the highest priority match is used. Please note that non-trailing partial
+wildcards within a section, like `/f*o/bar` or `/*foo/bar`, are **not** supported as wildcards.
 
 @@@
 
@@ -571,135 +574,5 @@ Scala
 :  @@snip [BouncyCastleClassicSSLEngineProvider.scala](/docs/src/test/scala/docs/remoting/BouncyCastleClassicSSLEngineProvider.scala) { #bouncy-castle-classic }
 
 Java
-:  @@snip [BouncyCastleClassicSSLEngineProvider.java](/docs/src/test/java/jdocs/remoting/BouncyCastleClassicSSLEngineProvider.java) { #bouncy-castle-classic }
-
-For Conscrypt:
-
-Scala
-:  @@snip [ConscryptClassicSSLEngineProvider.scala](/docs/src/test/scala/docs/remoting/ConscryptClassicSSLEngineProvider.scala) { #conscrypt-classic }
-
-Java
-:  @@snip [ConscryptClassicSSLEngineProvider.java](/docs/src/test/java/jdocs/remoting/ConscryptClassicSSLEngineProvider.java) { #conscrypt-classic }
-
-The provider is selected by class name, and reads the settings of the `security` section:
-
-```
-pekko.remote.classic {
-  enabled-transports = [pekko.remote.classic.netty.ssl]
-
-  netty.ssl {
-    ssl-engine-provider = "docs.remoting.BouncyCastleClassicSSLEngineProvider"
-
-    security {
-      # require ML-KEM
-      named-groups = ["X25519MLKEM768", "SecP256r1MLKEM768", "SecP384r1MLKEM1024"]
-    }
-  }
-}
-```
-
-### Untrusted Mode
-
-As soon as an actor system can connect to another remotely, it may in principle
-send any possible message to any actor contained within that remote system. One
-example may be sending a `PoisonPill` to the system guardian, shutting
-that system down. This is not always desired, and it can be disabled with the
-following setting:
-
-```
-pekko.remote.classic.untrusted-mode = on
-```
-
-This disallows sending of system messages (actor life-cycle commands,
-DeathWatch, etc.) and any message extending `PossiblyHarmful` to the
-system on which this flag is set. Should a client send them nonetheless they
-are dropped and logged (at DEBUG level in order to reduce the possibilities for
-a denial of service attack). `PossiblyHarmful` covers the predefined
-messages like `PoisonPill` and `Kill`, but it can also be added
-as a marker trait to user-defined messages.
-
-@@@ warning
-
-Untrusted mode does not give full protection against attacks by itself.
-It makes it slightly harder to perform malicious or unintended actions but
-it should be noted that @ref:[Java serialization](serialization.md#java-serialization)
-should still not be enabled.
-Additional protection can be achieved when running in an untrusted network by
-network security (e.g. firewalls) and/or enabling @ref:[TLS with mutual authentication](#remote-tls).
-
-@@@
-
-Messages sent with actor selection are by default discarded in untrusted mode, but
-permission to receive actor selection messages can be granted to specific actors
-defined in configuration:
-
-```
-pekko.remote.classic.trusted-selection-paths = ["/user/receptionist", "/user/namingService"]
-```
-
-The actual message must still not be of type `PossiblyHarmful`.
-
-In summary, the following operations are ignored by a system configured in
-untrusted mode when incoming via the remoting layer:
-
- * remote deployment (which also means no remote supervision)
- * remote DeathWatch
- * `system.stop()`, `PoisonPill`, `Kill`
- * sending any message which extends from the `PossiblyHarmful` marker
-interface, which includes `Terminated`
- * messages sent with actor selection, unless destination defined in `trusted-selection-paths`.
-
-@@@ note
-
-Enabling the untrusted mode does not remove the capability of the client to
-freely choose the target of its message sends, which means that messages not
-prohibited by the above rules can be sent to any actor in the remote system.
-It is good practice for a client-facing system to only contain a well-defined
-set of entry point actors, which then forward requests (possibly after
-performing validation) to another actor system containing the actual worker
-actors. If messaging between these two server-side systems is done using
-local `ActorRef` (they can be exchanged safely between actor systems
-within the same JVM), you can restrict the messages on this interface by
-marking them `PossiblyHarmful` so that a client cannot forge them.
-
-@@@
-
-## Remote Configuration
-
-There are lots of configuration properties that are related to remoting in Pekko. We refer to the
-@ref:[reference configuration](general/configuration-reference.md#config-pekko-remote) for more information.
-
-@@@ note
-
-Setting properties like the listening IP and port number programmatically is
-best done by using something like the following:
-
-@@snip [RemoteDeploymentDocTest.java](/docs/src/test/java/jdocs/remoting/RemoteDeploymentDocTest.java) { #programmatic }
-
-@@@
-
-<a id="remote-configuration-nat"></a>
-### Pekko behind NAT or in a Docker container
-
-In setups involving Network Address Translation (NAT), Load Balancers or Docker
-containers the hostname and port pair that Pekko binds to will be different than the "logical"
-host name and port pair that is used to connect to the system from the outside. This requires
-special configuration that sets both the logical and the bind pairs for remoting.
-
-```
-pekko.remote.classic.netty.tcp {
-      hostname = my.domain.com      # external (logical) hostname
-      port = 8000                   # external (logical) port
-
-      bind-hostname = local.address # internal (bind) hostname
-      bind-port = 7355              # internal (bind) port
-}
-```
-
-Keep in mind that local.address will most likely be in one of private network ranges:
-
- * *10.0.0.0 - 10.255.255.255* (network class A)
- * *172.16.0.0 - 172.31.255.255* (network class B)
- * *192.168.0.0 - 192.168.255.255* (network class C)
-
-For further details see [RFC 1597](https://www.rfc-editor.org/rfc/rfc1597.html) and [RFC 1918](https://www.rfc-editor.org/rfc/rfc1918.html).
+:  @@snip [BouncyCastleClassicSSLEngineProvider.java](/docs/src/test/java/jdocs/remoting/RemoteDeploymentDocTest.java) { #bouncy-castle-classic }
+...

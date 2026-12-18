@@ -3,11 +3,13 @@
 This directory contains standalone Lean 4 (`v4.15.0`) and TLA+ / Apalache (`v0.45.2`) specifications and machine-checked proofs for Classic Remoting passive-connection handoff, quarantine enforcement, stale-UID fencing, `EndpointWriter` takeover handoff, and `TestTransport` concurrency isolation:
 
 - **Issue #4494** (`https://github.com/apache/pekko/issues/4494`, PR `#4495` & PR `#4501`):
-  - `Issue4494FormalVerification.lean`: Mechanized proofs in Lean 4 (`0` `sorry`, `-DwarningAsError=true`) covering:
+  - `Issue4494FormalVerification.lean`: 13 mechanized disproofs and unbounded inductive safety theorems in Lean 4 (`0` `sorry`, `-DwarningAsError=true`) covering:
     1. `RegistryLateTerminatedModel`: Counterexample for `main`'s unguarded `unregisterEndpoint` evicting a live replacement endpoint on late `Terminated(oldActor)`, and unbounded proofs `repaired_late_terminated_preserves_replacement_writable` / `repaired_late_terminated_preserves_replacement_ro`.
     2. `ManagerTakeOverModel`: Unbounded trace-induction theorem `repaired_manager_preserves_all_safety_invariants` proving all 9 invariants across arbitrary sequences of `quarantineKnown`, `quarantineUnknown`, `inboundConnect`, `completeTakeOver`, and `roTerminated` (including strict UID isolation, zero false `Quarantined` signals on `Quarantine(address, None)`, and exact 1-to-1 `AssociatedEvent` / `DisassociatedEvent` lifecycle balance).
     3. `EndpointWriterHandoffModel`: Proofs `handoff_timeout_completes_takeover_and_flushes`, `takeover_with_empty_reader_completes_immediately`, and `crash_during_handoff_rescues_replacement_handle`.
-  - `Issue4494_TakeOverQuarantineAndFencing.tla` (buggy counterexample model on `main`) & `Issue4494_TakeOverQuarantineAndFencing_Fixed.tla` (repaired `EndpointManager` + `EndpointRegistry` model).
+    4. `MultiUidRegistryAndProbeRestoreModel`: Disproofs of single-slot `addressToRefuseUid` quarantine erasure (`single_slot_refuseUid_overwrites_active_quarantine`) and read-only failure clobbering/orphaning a live outbound probe (`buggy_keepQuarantinedOr_on_ro_failure_orphans_live_probe`), plus mechanized proofs of multi-UID explicit-quarantine retention across stale-UID fencing and `prune()` (`repaired_multi_uid_retains_quarantine_across_fencing_and_prune`), fencing vs probe-restore separation (`repaired_fencing_never_arms_probe_restore`), and unbounded 12-operation registry bijection preservation (`repaired_registry_trace_preserves_bijection`).
+    5. `AsyncHandoffAndGotUidIsolationModel`: Disproofs of `GotUid` dual-incarnation split-brain when `UsePassiveConnections = false` (`buggy_gotUid_creates_dual_incarnation_split_brain`), 6-step zombie stale-UID revival via `pendingReadHandoffs(stoppingRo)` across `supervisorStrategy` failure and `Terminated(ro)` (`buggy_ro_supervisor_failure_pending_handoff_revives_stale_uid`), and `resumeReadingIfNeeded` token-drop reader wedge (`buggy_resumeReadingIfNeeded_drops_resumable_token_wedge`), plus unbounded 10-event asynchronous trace-induction theorem `repaired_full_async_manager_unbounded_safety` proving all 15 safety and reader-resumption invariants for both `usePassive = true` and `usePassive = false`.
+  - `Issue4494_TakeOverQuarantineAndFencing.tla` (3-UID counterexample model reproducing quarantine bypass, dual-incarnation split-brain, and late-`Terminated` eviction) & `Issue4494_TakeOverQuarantineAndFencing_Fixed.tla` (repaired 3-UID, 16-transition `EndpointManager` + `EndpointRegistry` specification verified via both bounded checks on `InvIssue4494ManagerAll` and 1-step unbounded SMT induction on `IndInvIssue4494Manager`).
   - `Issue4494_EndpointWriterHandoff.tla` (buggy counterexample model on `main`) & `Issue4494_EndpointWriterHandoff_Fixed.tla` (repaired `EndpointWriter.handoff` model with deferred `TookOver`, bounded `HandoffTimeout`, `reader.isEmpty` fast-path, and `FlushAndStop` drain).
 - **Issue #4491** (`https://github.com/apache/pekko/issues/4491`, PR `#4493` & PR `#4502`):
   - `Issue4491FormalVerification.lean`: 20 mechanized Lean 4 disproofs and unbounded inductive safety theorems (`0` `sorry`, `-DwarningAsError=true`):
@@ -33,7 +35,12 @@ Expected result: exits `0` with `#print axioms` confirming every theorem depends
 Repaired models (expect `The outcome is: NoError`):
 
 ```bash
-apalache-mc check --length=10 --inv=InvIssue4494ManagerAll \
+# Bounded & unbounded 1-step SMT inductive invariant proof for EndpointManager + EndpointRegistry (#4495):
+apalache-mc check --length=5 --inv=InvIssue4494ManagerAll \
+  formal-verification/classic-remoting/Issue4494_TakeOverQuarantineAndFencing_Fixed.tla
+apalache-mc check --length=0 --inv=IndInvIssue4494Manager \
+  formal-verification/classic-remoting/Issue4494_TakeOverQuarantineAndFencing_Fixed.tla
+apalache-mc check --init=IndInvIssue4494Manager --inv=IndInvIssue4494Manager --length=1 \
   formal-verification/classic-remoting/Issue4494_TakeOverQuarantineAndFencing_Fixed.tla
 
 apalache-mc check --length=10 --inv=InvIssue4494WriterHandoffAll \
@@ -56,6 +63,12 @@ Buggy `main` counterexample models (expect `The outcome is: Error` with explicit
 
 ```bash
 apalache-mc check --length=6 --inv=InvNoQuarantinedUidActive \
+  formal-verification/classic-remoting/Issue4494_TakeOverQuarantineAndFencing.tla
+
+apalache-mc check --length=6 --inv=InvStrictUidIsolation \
+  formal-verification/classic-remoting/Issue4494_TakeOverQuarantineAndFencing.tla
+
+apalache-mc check --length=6 --inv=InvRegistryActorIdConsistency \
   formal-verification/classic-remoting/Issue4494_TakeOverQuarantineAndFencing.tla
 
 apalache-mc check --length=6 --inv=InvReplacementHandleNeverOrphaned \

@@ -801,9 +801,1986 @@ theorem crash_during_handoff_rescues_replacement_handle :
   decide
 
 end EndpointWriterHandoffModel
+
+/- ============================================================================
+   4. Multi-UID Refusal Retention, Registry Bijection & Probe-Restore Isolation
+   ============================================================================ -/
+namespace MultiUidRegistryAndProbeRestoreModel
+
+inductive Policy where
+  | pass (actorId : Nat) (uidOpt : Option Nat)
+  | gated (deadline : Nat)
+  | quarantined (uid : Nat) (deadline : Nat)
+  deriving DecidableEq, Repr
+
+structure FullRegistry where
+  policy          : Option Policy
+  writableActor   : Option Nat          -- actor recorded in writableToAddress
+  roSlot          : Option (Nat × Nat)  -- (actorId, uid) in addressToReadonly
+  roActor         : Option Nat          -- actor recorded in readonlyToAddress
+  refused         : List (Nat × Nat)    -- (uid, deadline) in addressToRefusedUids
+  explicitQuar    : List (Nat × Nat)    -- (uid, deadline) in addressToQuarantinedUids
+  quarToRestore   : Option (Nat × Nat)  -- (uid, deadline) in addressToQuarantinedUid
+  deriving DecidableEq, Repr
+
+def emptyRegistry : FullRegistry :=
+  { policy        := none
+    writableActor := none
+    roSlot        := none
+    roActor       := none
+    refused       := []
+    explicitQuar  := []
+    quarToRestore := none }
+
+def upsertDeadline (xs : List (Nat × Nat)) (u d : Nat) : List (Nat × Nat) :=
+  (u, d) :: xs.filter (fun p => p.1 != u)
+
+def hasUid (xs : List (Nat × Nat)) (u : Nat) : Bool :=
+  xs.any (fun p => p.1 == u)
+
+def isRefused (reg : FullRegistry) (u : Nat) : Bool :=
+  match reg.policy with
+  | some (Policy.quarantined qu _) => if qu == u then true else hasUid reg.refused u
+  | _ => hasUid reg.refused u
+
+def isExplicitlyQuarantined (reg : FullRegistry) (u : Nat) : Bool :=
+  match reg.policy with
+  | some (Policy.quarantined qu _) => if qu == u then true else hasUid reg.explicitQuar u
+  | _ => hasUid reg.explicitQuar u
+
+def quarantinedUidToRestore (reg : FullRegistry) : Option Nat :=
+  match reg.policy with
+  | some (Policy.quarantined u _) => some u
+  | some (Policy.pass _ (some _)) => none
+  | _ =>
+      if reg.roSlot.isSome then none
+      else reg.quarToRestore.map Prod.fst
+
+/-- Buggy single-slot `addressToRefuseUid` model: fencing a stale UID overwrites earlier quarantined UID. -/
+def buggySingleSlotFence (_refuseSlot : Option Nat) (staleUid : Nat) : Option Nat :=
+  some staleUid
+
+/-- DISPROOF 4A: Under single-slot `addressToRefuseUid`, quarantining `uid1 = 42` and subsequently
+    fencing stale `uid2 = 43` on restart to `uid3 = 44` overwrites `42`, allowing `42` to bypass quarantine! -/
+theorem single_slot_refuseUid_overwrites_active_quarantine :
+    let afterQ1 := some 42
+    let afterFence2 := buggySingleSlotFence afterQ1 43
+    afterFence2 ≠ some 42 := by
+  decide
+
+/-- Buggy `71fb77dda1` `keepQuarantinedOr` when called from a failing READ-ONLY `EndpointWriter`
+    (`failedActor = 10`) while a live outbound probe `Pass(20, none)` is registered in `policy`! -/
+def buggyKeepQuarantinedOrOnFailure (reg : FullRegistry) (failedActor : Nat) (d : Nat) : FullRegistry :=
+  match quarantinedUidToRestore { reg with roSlot := none } with
+  | some qUid =>
+      let wAct := if reg.writableActor == some failedActor then none else reg.writableActor
+      let rAct := if reg.roActor == some failedActor then none else reg.roActor
+      let rSlot := match reg.roSlot with
+        | some (id, u) => if id == failedActor then none else some (id, u)
+        | none => none
+      { reg with
+        policy        := some (Policy.quarantined qUid d)
+        writableActor := wAct
+        roSlot        := rSlot
+        roActor       := rAct
+        refused       := upsertDeadline reg.refused qUid d
+        explicitQuar  := upsertDeadline reg.explicitQuar qUid d
+        quarToRestore := some (qUid, d) }
+  | none => reg
+
+/-- DISPROOF 4B: `71fb77dda1`'s unguarded `keepQuarantinedOr` triggered by read-only failure (`actor 10`)
+    clobbers `Pass(20, none)` in `policy` while leaving `writableActor = some 20` orphaned in `writableToAddress`! -/
+theorem buggy_keepQuarantinedOr_on_ro_failure_orphans_live_probe :
+    let reg : FullRegistry :=
+      { policy        := some (Policy.pass 20 none)
+        writableActor := some 20
+        roSlot        := some (10, 1)
+        roActor       := some 10
+        refused       := [(1, 100)]
+        explicitQuar  := [(1, 100)]
+        quarToRestore := some (1, 100) }
+    let after := buggyKeepQuarantinedOrOnFailure reg 10 200
+    after.policy = some (Policy.quarantined 1 200) ∧ after.writableActor = some 20 := by
+  decide
+
+/-- Repaired registry operations preserving strict bijection & probe-restore isolation. -/
+def regFenceStaleUid (reg : FullRegistry) (u d : Nat) : FullRegistry :=
+  { reg with refused := upsertDeadline reg.refused u d }
+
+def regMarkUidAsQuarantined (reg : FullRegistry) (u d : Nat) : FullRegistry :=
+  let hasConfirmedOther :=
+    (match reg.policy with | some (Policy.pass _ (some wu)) => wu != u | _ => false) ||
+    (match reg.roSlot with | some (_, ru) => ru != u | none => false)
+  { reg with
+    refused       := upsertDeadline reg.refused u d
+    explicitQuar  := upsertDeadline reg.explicitQuar u d
+    quarToRestore := if hasConfirmedOther then reg.quarToRestore else some (u, d) }
+
+def regMarkAsQuarantined (reg : FullRegistry) (u d : Nat) : FullRegistry :=
+  let base := regMarkUidAsQuarantined reg u d
+  { base with
+    policy        := some (Policy.quarantined u d)
+    writableActor := none
+    quarToRestore := some (u, d) }
+
+def regRegisterWritable (reg : FullRegistry) (actorId : Nat) (uidOpt : Option Nat) : FullRegistry :=
+  match reg.policy with
+  | some (Policy.pass _ _) => reg
+  | _ =>
+      { reg with
+        policy        := some (Policy.pass actorId uidOpt)
+        writableActor := some actorId
+        quarToRestore := if uidOpt.isSome then none else reg.quarToRestore }
+
+def regRegisterWritableUid (reg : FullRegistry) (u : Nat) : FullRegistry :=
+  match reg.policy with
+  | some (Policy.pass ep _) =>
+      { reg with
+        policy        := some (Policy.pass ep (some u))
+        writableActor := some ep
+        quarToRestore := none }
+  | _ => reg
+
+def regRegisterReadOnly (reg : FullRegistry) (actorId u : Nat) : FullRegistry :=
+  { reg with
+    roSlot        := some (actorId, u)
+    roActor       := some actorId
+    quarToRestore := none }
+
+def regRemovePolicy (reg : FullRegistry) : FullRegistry :=
+  { reg with
+    policy        := none
+    writableActor := none
+    quarToRestore := none }
+
+def regUnregister (reg : FullRegistry) (actorId : Nat) : FullRegistry :=
+  if reg.writableActor == some actorId then
+    let nextPol :=
+      match reg.policy with
+      | some (Policy.pass ep uidOpt) => if ep == actorId then none else some (Policy.pass ep uidOpt)
+      | other => other
+    { reg with policy := nextPol, writableActor := none }
+  else if reg.roActor == some actorId then
+    let nextRo :=
+      match reg.roSlot with
+      | some (ep, u) => if ep == actorId then none else some (ep, u)
+      | none => none
+    { reg with roSlot := nextRo, roActor := none }
+  else reg
+
+def regMarkFailed (reg : FullRegistry) (actorId d : Nat) : FullRegistry :=
+  if reg.writableActor == some actorId then
+    let nextPol :=
+      match reg.policy with
+      | some (Policy.quarantined u qd) => some (Policy.quarantined u qd)
+      | some (Policy.pass ep uidOpt) =>
+          if ep == actorId then some (Policy.gated d) else some (Policy.pass ep uidOpt)
+      | some (Policy.gated gd) => some (Policy.gated gd)
+      | none => some (Policy.gated d)
+    { reg with policy := nextPol, writableActor := none }
+  else if reg.roActor == some actorId then
+    let nextRo :=
+      match reg.roSlot with
+      | some (ep, u) => if ep == actorId then none else some (ep, u)
+      | none => none
+    { reg with roSlot := nextRo, roActor := none }
+  else reg
+
+/-- Repaired `keepQuarantinedOr(remoteAddress, failedEndpoint)`:
+    ONLY restores `Quarantined` when `failedActor` IS the active unconfirmed probe `Pass(failedActor, none)`
+    (and no confirmed `roSlot` is active), or `policy` is already `Quarantined`! -/
+def repairedKeepQuarantinedOrFailure (reg : FullRegistry) (failedActor d : Nat) : FullRegistry :=
+  match reg.policy with
+  | some (Policy.pass ep none) =>
+      if ep == failedActor then
+        match quarantinedUidToRestore reg with
+        | some qUid => regMarkAsQuarantined (regUnregister reg failedActor) qUid d
+        | none      => regMarkFailed reg failedActor d
+      else
+        regMarkFailed reg failedActor d
+  | some (Policy.quarantined _ _) =>
+      regUnregister reg failedActor
+  | _ =>
+      regMarkFailed reg failedActor d
+
+/-- Repaired `HopelessAssociation(Some(u))` from `failedActor`: never clobbers a live different `Pass` or `roSlot`! -/
+def repairedHopelessKnown (reg : FullRegistry) (failedActor u d : Nat) : FullRegistry :=
+  let reg0 := regUnregister reg failedActor
+  let reg1 :=
+    match reg0.roSlot with
+    | some (_, ru) => if ru == u then { reg0 with roSlot := none, roActor := none } else reg0
+    | none => reg0
+  let hasOtherRo := match reg1.roSlot with | some (_, ru) => ru != u | none => false
+  match reg1.policy with
+  | some (Policy.pass _ (some curU)) =>
+      if curU == u then
+        let cleaned := { reg1 with policy := none, writableActor := none }
+        if hasOtherRo then regMarkUidAsQuarantined cleaned u d
+        else regMarkAsQuarantined cleaned u d
+      else
+        regMarkUidAsQuarantined reg1 u d
+  | some (Policy.pass _ none) =>
+      regMarkUidAsQuarantined reg1 u d
+  | _ =>
+      if hasOtherRo then regMarkUidAsQuarantined reg1 u d
+      else regMarkAsQuarantined reg1 u d
+
+def regPrune (reg : FullRegistry) (now : Nat) : FullRegistry :=
+  let nextPol :=
+    match reg.policy with
+    | some (Policy.gated d) => if now < d then some (Policy.gated d) else none
+    | some (Policy.quarantined u d) => if now < d then some (Policy.quarantined u d) else none
+    | other => other
+  let nextRef := reg.refused.filter (fun p => decide (now < p.2))
+  let nextExp := reg.explicitQuar.filter (fun p => decide (now < p.2))
+  let nextQRest :=
+    match reg.quarToRestore with
+    | some (u, d) => if now < d then some (u, d) else none
+    | none => none
+  { reg with
+    policy        := nextPol
+    refused       := nextRef
+    explicitQuar  := nextExp
+    quarToRestore := nextQRest }
+
+/-- REPAIR THEOREM 4A (Multi-UID Retention Across Fencing & Prune):
+    For ALL `qUid ≠ fencedUid` and ALL timestamps `fDeadline ≤ now < qDeadline`, fencing `fencedUid`
+    and pruning at `now` removes expired `fencedUid` while strictly retaining `qUid` as both refused
+    (`isRefused = true`) and explicitly quarantined (`isExplicitlyQuarantined = true`)! -/
+theorem repaired_multi_uid_retains_quarantine_across_fencing_and_prune
+    (qUid fencedUid now qDeadline fDeadline : Nat)
+    (hNe : qUid ≠ fencedUid)
+    (hActive : now < qDeadline)
+    (hExpired : ¬ (now < fDeadline)) :
+    let r1 := regMarkAsQuarantined emptyRegistry qUid qDeadline
+    let r2 := regRegisterWritable r1 1 (some 999)
+    let r3 := regFenceStaleUid r2 fencedUid fDeadline
+    let r4 := regPrune r3 now
+    isRefused r4 qUid = true ∧
+    isExplicitlyQuarantined r4 qUid = true ∧
+    isRefused r4 fencedUid = false := by
+  dsimp [emptyRegistry, regMarkAsQuarantined, regMarkUidAsQuarantined,
+         regRegisterWritable, regFenceStaleUid, regPrune,
+         isRefused, isExplicitlyQuarantined, upsertDeadline, hasUid]
+  have hBne : (qUid != fencedUid) = true := bne_iff_ne.mpr hNe
+  have hBeqFalse : (fencedUid == qUid) = false := beq_false_of_ne (Ne.symm hNe)
+  have hActDec : decide (now < qDeadline) = true := decide_eq_true hActive
+  have hExpDec : decide (now < fDeadline) = false := decide_eq_false hExpired
+  simp [List.filter, hBne, hBeqFalse, hActDec, hExpDec, hNe]
+
+/-- REPAIR THEOREM 4B (Fencing Never Arms Probe-Restore):
+    Stale-UID fencing (`regFenceStaleUid`) never sets `quarantinedUidToRestore`, so a subsequent
+    transient failure on an outbound probe enters `Gated` backoff rather than `Quarantined`! -/
+theorem repaired_fencing_never_arms_probe_restore (staleUid probeId d1 d2 : Nat) :
+    let r1 := regFenceStaleUid emptyRegistry staleUid d1
+    let r2 := regRegisterWritable r1 probeId none
+    let r3 := repairedKeepQuarantinedOrFailure r2 probeId d2
+    quarantinedUidToRestore r2 = none ∧ r3.policy = some (Policy.gated d2) := by
+  dsimp [emptyRegistry, regFenceStaleUid, regRegisterWritable,
+         repairedKeepQuarantinedOrFailure, quarantinedUidToRestore, regMarkFailed]
+  simp
+
+/-- Structural bijection invariant of `FullRegistry`. -/
+def RegBijection (reg : FullRegistry) : Prop :=
+  (reg.writableActor = match reg.policy with | some (Policy.pass ep _) => some ep | _ => none) ∧
+  (reg.roActor = reg.roSlot.map Prod.fst)
+
+inductive RegOp where
+  | registerWritable (actorId : Nat) (uidOpt : Option Nat)
+  | registerWritableUid (u : Nat)
+  | registerReadOnly (actorId u : Nat)
+  | unregister (actorId : Nat)
+  | markFailed (actorId d : Nat)
+  | markQuarantined (u d : Nat)
+  | markUidQuarantined (u d : Nat)
+  | fenceStale (u d : Nat)
+  | removePolicy
+  | keepQuarantinedOrFail (failedActor d : Nat)
+  | hopelessKnown (failedActor u d : Nat)
+  | prune (now : Nat)
+  deriving DecidableEq, Repr
+
+def applyRegOp (reg : FullRegistry) (op : RegOp) : FullRegistry :=
+  match op with
+  | RegOp.registerWritable a uo     => regRegisterWritable reg a uo
+  | RegOp.registerWritableUid u     => regRegisterWritableUid reg u
+  | RegOp.registerReadOnly a u      => regRegisterReadOnly reg a u
+  | RegOp.unregister a              => regUnregister reg a
+  | RegOp.markFailed a d            => regMarkFailed reg a d
+  | RegOp.markQuarantined u d       => regMarkAsQuarantined reg u d
+  | RegOp.markUidQuarantined u d    => regMarkUidAsQuarantined reg u d
+  | RegOp.fenceStale u d            => regFenceStaleUid reg u d
+  | RegOp.removePolicy              => regRemovePolicy reg
+  | RegOp.keepQuarantinedOrFail a d => repairedKeepQuarantinedOrFailure reg a d
+  | RegOp.hopelessKnown a u d       => repairedHopelessKnown reg a u d
+  | RegOp.prune now                 => regPrune reg now
+
+theorem regUnregister_preserves_bijection (reg : FullRegistry) (a : Nat) (h : RegBijection reg) :
+    RegBijection (regUnregister reg a) := by
+  rcases h with ⟨hw, hr⟩
+  dsimp [regUnregister]
+  by_cases hwa : (reg.writableActor == some a) = true
+  · simp only [hwa, ↓reduceIte]
+    have hEqW : reg.writableActor = some a := eq_of_beq hwa
+    rw [hw] at hEqW
+    cases hp : reg.policy with
+    | none => rw [hp] at hEqW; contradiction
+    | some p =>
+        cases p with
+        | gated _ => rw [hp] at hEqW; contradiction
+        | quarantined _ _ => rw [hp] at hEqW; contradiction
+        | pass ep uo =>
+            rw [hp] at hEqW
+            injection hEqW with hep
+            subst hep
+            simp [RegBijection, hr]
+  · have hwaf : (reg.writableActor == some a) = false := Bool.eq_false_iff.mpr hwa
+    simp only [hwaf, Bool.false_eq_true, ↓reduceIte]
+    by_cases hra : (reg.roActor == some a) = true
+    · simp only [hra, ↓reduceIte]
+      have hEqR : reg.roActor = some a := eq_of_beq hra
+      rw [hr] at hEqR
+      cases hrs : reg.roSlot with
+      | none => rw [hrs] at hEqR; contradiction
+      | some pr =>
+          rcases pr with ⟨ep, u⟩
+          rw [hrs] at hEqR
+          dsimp at hEqR
+          injection hEqR with hep
+          subst hep
+          simp [RegBijection, hw]
+    · have hraf : (reg.roActor == some a) = false := Bool.eq_false_iff.mpr hra
+      simp only [hraf, Bool.false_eq_true, ↓reduceIte]
+      exact ⟨hw, hr⟩
+
+theorem regMarkFailed_preserves_bijection (reg : FullRegistry) (a d : Nat) (h : RegBijection reg) :
+    RegBijection (regMarkFailed reg a d) := by
+  rcases h with ⟨hw, hr⟩
+  dsimp [regMarkFailed]
+  by_cases hwa : (reg.writableActor == some a) = true
+  · simp only [hwa, ↓reduceIte]
+    have hEqW : reg.writableActor = some a := eq_of_beq hwa
+    rw [hw] at hEqW
+    cases hp : reg.policy with
+    | none => rw [hp] at hEqW; contradiction
+    | some p =>
+        cases p with
+        | gated _ => rw [hp] at hEqW; contradiction
+        | quarantined _ _ => rw [hp] at hEqW; contradiction
+        | pass ep uo =>
+            rw [hp] at hEqW
+            injection hEqW with hep
+            subst hep
+            simp [RegBijection, hr]
+  · have hwaf : (reg.writableActor == some a) = false := Bool.eq_false_iff.mpr hwa
+    simp only [hwaf, Bool.false_eq_true, ↓reduceIte]
+    by_cases hra : (reg.roActor == some a) = true
+    · simp only [hra, ↓reduceIte]
+      have hEqR : reg.roActor = some a := eq_of_beq hra
+      rw [hr] at hEqR
+      cases hrs : reg.roSlot with
+      | none => rw [hrs] at hEqR; contradiction
+      | some pr =>
+          rcases pr with ⟨ep, u⟩
+          rw [hrs] at hEqR
+          dsimp at hEqR
+          injection hEqR with hep
+          subst hep
+          simp [RegBijection, hw]
+    · have hraf : (reg.roActor == some a) = false := Bool.eq_false_iff.mpr hra
+      simp only [hraf, Bool.false_eq_true, ↓reduceIte]
+      exact ⟨hw, hr⟩
+
+theorem repairedHopelessKnown_step2_preserves_bijection (reg1 : FullRegistry) (u d : Nat) (h1 : RegBijection reg1) :
+    RegBijection (
+      let hasOtherRo := match reg1.roSlot with | some (_, ru) => ru != u | none => false
+      match reg1.policy with
+      | some (Policy.pass _ (some curU)) =>
+          if curU == u then
+            let cleaned := { reg1 with policy := none, writableActor := none }
+            if hasOtherRo then regMarkUidAsQuarantined cleaned u d
+            else regMarkAsQuarantined cleaned u d
+          else
+            regMarkUidAsQuarantined reg1 u d
+      | some (Policy.pass _ none) =>
+          regMarkUidAsQuarantined reg1 u d
+      | _ =>
+          if hasOtherRo then regMarkUidAsQuarantined reg1 u d
+          else regMarkAsQuarantined reg1 u d) := by
+  rcases h1 with ⟨hw1, hr1⟩
+  dsimp only []
+  cases hp1 : reg1.policy with
+  | none =>
+      by_cases ho : (match reg1.roSlot with | some (_, ru) => ru != u | none => false) = true
+      · rw [hp1] at hw1
+        simp only [ho, ↓reduceIte]
+        dsimp [regMarkUidAsQuarantined, RegBijection]
+        rw [hp1]
+        exact ⟨hw1, hr1⟩
+      · have hof : (match reg1.roSlot with | some (_, ru) => ru != u | none => false) = false := Bool.eq_false_iff.mpr ho
+        simp only [hof, Bool.false_eq_true, ↓reduceIte]
+        dsimp [regMarkAsQuarantined, regMarkUidAsQuarantined, RegBijection]
+        exact ⟨rfl, hr1⟩
+  | some p1 =>
+      cases p1 with
+      | gated _ =>
+          by_cases ho : (match reg1.roSlot with | some (_, ru) => ru != u | none => false) = true
+          · rw [hp1] at hw1
+            simp only [ho, ↓reduceIte]
+            dsimp [regMarkUidAsQuarantined, RegBijection]
+            rw [hp1]
+            exact ⟨hw1, hr1⟩
+          · have hof : (match reg1.roSlot with | some (_, ru) => ru != u | none => false) = false := Bool.eq_false_iff.mpr ho
+            simp only [hof, Bool.false_eq_true, ↓reduceIte]
+            dsimp [regMarkAsQuarantined, regMarkUidAsQuarantined, RegBijection]
+            exact ⟨rfl, hr1⟩
+      | quarantined _ _ =>
+          by_cases ho : (match reg1.roSlot with | some (_, ru) => ru != u | none => false) = true
+          · rw [hp1] at hw1
+            simp only [ho, ↓reduceIte]
+            dsimp [regMarkUidAsQuarantined, RegBijection]
+            rw [hp1]
+            exact ⟨hw1, hr1⟩
+          · have hof : (match reg1.roSlot with | some (_, ru) => ru != u | none => false) = false := Bool.eq_false_iff.mpr ho
+            simp only [hof, Bool.false_eq_true, ↓reduceIte]
+            dsimp [regMarkAsQuarantined, regMarkUidAsQuarantined, RegBijection]
+            exact ⟨rfl, hr1⟩
+      | pass curEp curUo =>
+          cases curUo with
+          | none =>
+              dsimp [regMarkUidAsQuarantined, RegBijection]
+              rw [hp1] at hw1 ⊢
+              exact ⟨hw1, hr1⟩
+          | some curU =>
+              by_cases hcu : (curU == u) = true
+              · simp only [hcu, ↓reduceIte]
+                by_cases ho : (match reg1.roSlot with | some (_, ru) => ru != u | none => false) = true
+                · simp only [ho, ↓reduceIte]
+                  dsimp [regMarkUidAsQuarantined, RegBijection]
+                  exact ⟨rfl, hr1⟩
+                · have hof : (match reg1.roSlot with | some (_, ru) => ru != u | none => false) = false := Bool.eq_false_iff.mpr ho
+                  simp only [hof, Bool.false_eq_true, ↓reduceIte]
+                  dsimp [regMarkAsQuarantined, regMarkUidAsQuarantined, RegBijection]
+                  exact ⟨rfl, hr1⟩
+              · have hcuf : (curU == u) = false := Bool.eq_false_iff.mpr hcu
+                simp only [hcuf, Bool.false_eq_true, ↓reduceIte]
+                dsimp [regMarkUidAsQuarantined, RegBijection]
+                rw [hp1] at hw1 ⊢
+                exact ⟨hw1, hr1⟩
+
+theorem repairedHopelessKnown_step1_preserves_bijection (reg0 : FullRegistry) (u : Nat) (h0 : RegBijection reg0) :
+    RegBijection (match reg0.roSlot with
+      | some (_, ru) => if ru == u then { reg0 with roSlot := none, roActor := none } else reg0
+      | none => reg0) := by
+  rcases h0 with ⟨hw0, hr0⟩
+  cases hrs : reg0.roSlot with
+  | none =>
+      rw [hrs] at hr0
+      exact ⟨hw0, by simpa [hrs] using hr0⟩
+  | some pr =>
+      rcases pr with ⟨rep, ru⟩
+      by_cases hru : (ru == u) = true
+      · simp only [hru, ↓reduceIte]
+        exact ⟨hw0, rfl⟩
+      · have hruf : (ru == u) = false := Bool.eq_false_iff.mpr hru
+        simp only [hruf, Bool.false_eq_true, ↓reduceIte]
+        rw [hrs] at hr0
+        exact ⟨hw0, by simpa [hrs] using hr0⟩
+
+theorem applyRegOp_preserves_bijection (reg : FullRegistry) (op : RegOp) (h : RegBijection reg) :
+    RegBijection (applyRegOp reg op) := by
+  rcases h with ⟨hw, hr⟩
+  cases op with
+  | registerWritable a uo =>
+      dsimp [applyRegOp, regRegisterWritable]
+      cases hp : reg.policy with
+      | none => simp [RegBijection, hr]
+      | some p =>
+          cases p with
+          | pass ep curUo =>
+              rw [hp] at hw
+              simp [RegBijection, hp, hw, hr]
+          | gated _ => simp [RegBijection, hr]
+          | quarantined _ _ => simp [RegBijection, hr]
+  | registerWritableUid u =>
+      dsimp [applyRegOp, regRegisterWritableUid]
+      cases hp : reg.policy with
+      | none =>
+          rw [hp] at hw
+          simp [RegBijection, hp, hw, hr]
+      | some p =>
+          cases p with
+          | pass ep _ => simp [RegBijection, hr]
+          | gated _ =>
+              rw [hp] at hw
+              simp [RegBijection, hp, hw, hr]
+          | quarantined _ _ =>
+              rw [hp] at hw
+              simp [RegBijection, hp, hw, hr]
+  | registerReadOnly a u =>
+      dsimp [applyRegOp, regRegisterReadOnly]
+      exact ⟨hw, rfl⟩
+  | unregister a =>
+      exact regUnregister_preserves_bijection reg a ⟨hw, hr⟩
+  | markFailed a d =>
+      exact regMarkFailed_preserves_bijection reg a d ⟨hw, hr⟩
+  | markQuarantined u d =>
+      dsimp [applyRegOp, regMarkAsQuarantined, regMarkUidAsQuarantined]
+      exact ⟨rfl, hr⟩
+  | markUidQuarantined u d =>
+      dsimp [applyRegOp, regMarkUidAsQuarantined]
+      exact ⟨hw, hr⟩
+  | fenceStale u d =>
+      dsimp [applyRegOp, regFenceStaleUid]
+      exact ⟨hw, hr⟩
+  | removePolicy =>
+      dsimp [applyRegOp, regRemovePolicy]
+      exact ⟨rfl, hr⟩
+  | keepQuarantinedOrFail a d =>
+      dsimp [applyRegOp, repairedKeepQuarantinedOrFailure]
+      cases hp : reg.policy with
+      | none =>
+          have h1 := regMarkFailed_preserves_bijection reg a d ⟨hw, hr⟩
+          simpa [hp] using h1
+      | some p =>
+          cases p with
+          | gated gd =>
+              have h1 := regMarkFailed_preserves_bijection reg a d ⟨hw, hr⟩
+              simpa [hp] using h1
+          | quarantined qu qd =>
+              exact regUnregister_preserves_bijection reg a ⟨hw, hr⟩
+          | pass ep uo =>
+              cases uo with
+              | some u =>
+                  exact regMarkFailed_preserves_bijection reg a d ⟨hw, hr⟩
+              | none =>
+                  by_cases hea : (ep == a) = true
+                  · simp only [hea, ↓reduceIte]
+                    cases hq : quarantinedUidToRestore reg with
+                    | none => exact regMarkFailed_preserves_bijection reg a d ⟨hw, hr⟩
+                    | some qu =>
+                        have hUn := regUnregister_preserves_bijection reg a ⟨hw, hr⟩
+                        rcases hUn with ⟨_, hrUn⟩
+                        dsimp [regMarkAsQuarantined, regMarkUidAsQuarantined]
+                        exact ⟨rfl, hrUn⟩
+                  · have heaf : (ep == a) = false := Bool.eq_false_iff.mpr hea
+                    simp only [heaf, Bool.false_eq_true, ↓reduceIte]
+                    exact regMarkFailed_preserves_bijection reg a d ⟨hw, hr⟩
+  | hopelessKnown a u d =>
+      dsimp [applyRegOp, repairedHopelessKnown]
+      have h0 := regUnregister_preserves_bijection reg a ⟨hw, hr⟩
+      have h1 := repairedHopelessKnown_step1_preserves_bijection (regUnregister reg a) u h0
+      exact repairedHopelessKnown_step2_preserves_bijection _ u d h1
+  | prune now =>
+      dsimp [applyRegOp, regPrune]
+      cases hp : reg.policy with
+      | none => rw [hp] at hw; exact ⟨hw, hr⟩
+      | some p =>
+          cases p with
+          | pass ep uo => rw [hp] at hw; exact ⟨hw, hr⟩
+          | gated d =>
+              rw [hp] at hw
+              by_cases hlt : now < d <;> simp [hlt, RegBijection, hw, hr]
+          | quarantined u d =>
+              rw [hp] at hw
+              by_cases hlt : now < d <;> simp [hlt, RegBijection, hw, hr]
+
+/-- REPAIR THEOREM 4C (Unbounded Registry Bijection Trace Theorem):
+    Across ANY finite sequence of registry & failure operations (`registerWritable`, `registerWritableUid`,
+    `registerReadOnly`, `unregister`, `markFailed`, `markQuarantined`, `markUidQuarantined`, `fenceStale`,
+    `removePolicy`, `keepQuarantinedOrFail`, `hopelessKnown`, `prune`), `writableToAddress` and
+    `readonlyToAddress` remain in exact 1-to-1 bijection with `addressToWritable` and `addressToReadonly`
+    (zero orphaned live actors)! -/
+theorem repaired_registry_trace_preserves_bijection (ops : List RegOp) :
+    RegBijection (ops.foldl applyRegOp emptyRegistry) := by
+  have hGen : ∀ (xs : List RegOp) (r : FullRegistry), RegBijection r → RegBijection (xs.foldl applyRegOp r) := by
+    intro xs
+    induction xs with
+    | nil => intro r hr; exact hr
+    | cons op rest ih =>
+        intro r hr
+        exact ih (applyRegOp r op) (applyRegOp_preserves_bijection r op hr)
+  exact hGen ops emptyRegistry ⟨rfl, rfl⟩
+
+end MultiUidRegistryAndProbeRestoreModel
+
+/- ============================================================================
+   5. Full Async Handoff, `GotUid` Split-Brain Prevention & Resumption Conservation
+   ============================================================================ -/
+namespace AsyncHandoffAndGotUidIsolationModel
+
+structure AsyncState where
+  usePassive           : Bool
+  refused              : List Nat
+  writableProbe        : Bool        -- true iff Pass(w, None) is active
+  writableUid          : Option Nat  -- Some wu iff Pass(w, Some(wu)) is active
+  writerReadingStopped : Bool        -- true iff active confirmed writer is paused in notReading
+  roUid                : Option Nat  -- Some ru iff active roEp(ru) is in addressToReadonly
+  pendingFromWriter    : Option Nat  -- pendingReadHandoffs(writer) handle UID
+  pendingFromRo        : Option Nat  -- pendingReadHandoffs(ro or stoppingRo) handle UID
+  resumableOnActiveRo  : Bool        -- active roEp holds ResumableReader for active writer
+  resumableOnStopping  : Bool        -- stopping roEp awaiting Terminated holds ResumableReader for active writer
+  deriving DecidableEq, Repr
+
+def addRef (xs : List Nat) (u : Nat) : List Nat :=
+  if xs.contains u then xs else u :: xs
+
+theorem mem_addRef (xs : List Nat) (a x : Nat) :
+    x ∈ addRef xs a ↔ (x = a ∨ x ∈ xs) := by
+  dsimp [addRef]
+  by_cases h : xs.contains a = true
+  · simp only [h, ↓reduceIte]
+    have ha : a ∈ xs := List.mem_of_elem_eq_true h
+    constructor
+    · intro hx; exact Or.inr hx
+    · intro hOr; cases hOr with | inl hEq => subst hEq; exact ha | inr hx => exact hx
+  · have hf : xs.contains a = false := Bool.eq_false_iff.mpr h
+    rw [hf]; simp
+
+/-- DISPROOF 5A (`GotUid` Dual-Incarnation Split-Brain in `71fb77dda1`):
+    When `roUid = some 1` (`UsePassiveConnections = false`) and an outbound probe receives `GotUid(2)`,
+    `71fb77dda1` updates `writableUid := some 2` without tearing down or fencing `roUid = some 1`! -/
+def buggyGotUid71fb (st : AsyncState) (u : Nat) : AsyncState :=
+  if (st.writableProbe || st.writableUid.isSome) && !st.refused.contains u then
+    { st with writableProbe := false, writableUid := some u }
+  else st
+
+theorem buggy_gotUid_creates_dual_incarnation_split_brain :
+    let s0 : AsyncState :=
+      { usePassive := false, refused := [], writableProbe := true, writableUid := none,
+        writerReadingStopped := false, roUid := some 1, pendingFromWriter := none,
+        pendingFromRo := none, resumableOnActiveRo := false, resumableOnStopping := false }
+    let s1 := buggyGotUid71fb s0 2
+    s1.roUid = some 1 ∧ s1.writableUid = some 2 := by
+  decide
+
+/-- DISPROOF 5B (6-Step Zombie-Revival via `pendingReadHandoffs(stoppingRo)` in `71fb77dda1`):
+    `ro1(uid=1)` has `TakeOver(uid=1)` (`pendingFromRo = some 1`), `ro1` fails in `supervisorStrategy`
+    (`roUid := none`, leaving `pendingFromRo = some 1`), `InboundConnect(2)` registers `roUid := some 2`
+    without clearing `pendingFromRo` or fencing `1`, and `Terminated(ro1)` revives `roUid := some 1`! -/
+def buggyRoFailThenCrossInboundThenTerminated (u1 u2 : Nat) : AsyncState :=
+  let sWithPendingTakeOver : AsyncState :=
+    { usePassive := false, refused := [], writableProbe := false, writableUid := none,
+      writerReadingStopped := false, roUid := some u1, pendingFromWriter := none,
+      pendingFromRo := some u1, resumableOnActiveRo := false, resumableOnStopping := false }
+  let sAfterFail := { sWithPendingTakeOver with roUid := none }
+  let sAfterUid2 := { sAfterFail with roUid := some u2 }
+  match sAfterUid2.pendingFromRo with
+  | some pu =>
+      if sAfterUid2.refused.contains pu then { sAfterUid2 with pendingFromRo := none }
+      else { sAfterUid2 with roUid := some pu, pendingFromRo := none }
+  | none => sAfterUid2
+
+theorem buggy_ro_supervisor_failure_pending_handoff_revives_stale_uid :
+    (buggyRoFailThenCrossInboundThenTerminated 1 2).roUid = some 1 := by
+  decide
+
+/-- DISPROOF 5C (`resumeReadingIfNeeded` Token Drop Wedge):
+    If `Terminated(oldRo)` skips `ResumeReading` because a replacement `ro2` is already active,
+    but drops `ResumableReader` without transferring it to `ro2`, then when `ro2` later terminates,
+    `writerReadingStopped` remains permanently wedged at `true`! -/
+theorem buggy_resumeReadingIfNeeded_drops_resumable_token_wedge :
+    let sBeforeOldRoTerminated : AsyncState :=
+      { usePassive := true, refused := [], writableProbe := false, writableUid := some 1,
+        writerReadingStopped := true, roUid := some 1, pendingFromWriter := none,
+        pendingFromRo := none, resumableOnActiveRo := false, resumableOnStopping := true }
+    let sAfterOldRoTerminated := { sBeforeOldRoTerminated with resumableOnStopping := false }
+    let sAfterNewRoTerminated := { sAfterOldRoTerminated with roUid := none }
+    sAfterNewRoTerminated.writableUid = some 1 ∧
+    sAfterNewRoTerminated.roUid = none ∧
+    sAfterNewRoTerminated.writerReadingStopped = true := by
+  decide
+
+inductive AsyncEvent where
+  | quarantineKnown (u : Nat)
+  | quarantineUnknown
+  | outboundSendProbe
+  | outboundGotUid (u : Nat)
+  | inboundConnect (u : Nat)
+  | completeStopReading
+  | completeTakeOver
+  | writableTransientFail
+  | roSupervisorFail
+  | stoppingRoTerminated
+  deriving DecidableEq, Repr
+
+def initAsync (usePassive : Bool) : AsyncState :=
+  { usePassive           := usePassive
+    refused              := []
+    writableProbe        := false
+    writableUid          := none
+    writerReadingStopped := false
+    roUid                := none
+    pendingFromWriter    := none
+    pendingFromRo        := none
+    resumableOnActiveRo  := false
+    resumableOnStopping  := false }
+
+def fenceOptMismatch (ref : List Nat) (opt : Option Nat) (target : Nat) : List Nat :=
+  match opt with
+  | some oldU => if oldU == target then ref else addRef ref oldU
+  | none => ref
+
+def stepAsync (st : AsyncState) (ev : AsyncEvent) : AsyncState :=
+  match ev with
+  | AsyncEvent.quarantineKnown u =>
+      let ref1 := addRef st.refused u
+      let stopW := st.writableUid == some u
+      let stopRo := st.roUid == some u
+      let dropPW := stopW || (st.pendingFromWriter == some u)
+      let dropPR := stopRo || (st.pendingFromRo == some u)
+      { st with
+        refused              := ref1
+        writableUid          := if stopW then none else st.writableUid
+        writerReadingStopped := if stopW then false else (if dropPW && !st.resumableOnActiveRo && !st.resumableOnStopping then false else st.writerReadingStopped)
+        roUid                := if stopRo then none else st.roUid
+        pendingFromWriter    := if dropPW then none else st.pendingFromWriter
+        pendingFromRo        := if dropPR then none else st.pendingFromRo
+        resumableOnActiveRo  := if stopW || stopRo then false else st.resumableOnActiveRo
+        resumableOnStopping  := if stopW || dropPR then false else (if stopRo then false else st.resumableOnStopping) }
+  | AsyncEvent.quarantineUnknown =>
+      { st with
+        writableProbe        := false
+        writableUid          := none
+        writerReadingStopped := false
+        roUid                := none
+        pendingFromWriter    := none
+        pendingFromRo        := none
+        resumableOnActiveRo  := false
+        resumableOnStopping  := false }
+  | AsyncEvent.outboundSendProbe =>
+      if !st.writableProbe && st.writableUid.isNone then
+        { st with writableProbe := true, writerReadingStopped := false }
+      else st
+  | AsyncEvent.outboundGotUid u =>
+      if !(st.writableProbe || st.writableUid.isSome) then st
+      else if st.refused.contains u then
+        let stopRo := st.roUid == some u
+        { st with
+          writableProbe        := false
+          writableUid          := none
+          writerReadingStopped := false
+          roUid                := if stopRo then none else st.roUid
+          pendingFromWriter    := none
+          pendingFromRo        := if stopRo || st.pendingFromRo == some u then none else st.pendingFromRo
+          resumableOnActiveRo  := false
+          resumableOnStopping  := false }
+      else
+        let r1 := fenceOptMismatch st.refused st.writableUid u
+        let r2 := fenceOptMismatch r1 st.roUid u
+        let r3 := fenceOptMismatch r2 st.pendingFromWriter u
+        let r4 := fenceOptMismatch r3 st.pendingFromRo u
+        let keepRo := st.roUid == some u
+        let keepPR := st.pendingFromRo == some u
+        { st with
+          refused              := r4
+          writableProbe        := false
+          writableUid          := some u
+          writerReadingStopped := false
+          roUid                := if keepRo then st.roUid else none
+          pendingFromWriter    := none
+          pendingFromRo        := if keepPR then st.pendingFromRo else none
+          resumableOnActiveRo  := false
+          resumableOnStopping  := false }
+  | AsyncEvent.inboundConnect u =>
+      if st.refused.contains u then st
+      else
+        let r1 := fenceOptMismatch st.refused st.pendingFromWriter u
+        let r2 := fenceOptMismatch r1 st.pendingFromRo u
+        match st.roUid with
+        | some ru =>
+            if ru == u then
+              let r3 := fenceOptMismatch r2 st.writableUid u
+              let keepW := st.writableUid == some u
+              { st with
+                refused              := r3
+                writableUid          := if keepW then st.writableUid else none
+                writerReadingStopped := if keepW then st.writerReadingStopped else false
+                pendingFromWriter    := none
+                pendingFromRo        := some u
+                resumableOnActiveRo  := if keepW then st.resumableOnActiveRo else false
+                resumableOnStopping  := if keepW then st.resumableOnStopping else false }
+            else
+              let r3 := addRef r2 ru
+              match st.writableUid with
+              | some wu =>
+                  if wu == u then
+                    { st with
+                      refused              := r3
+                      roUid                := none
+                      writerReadingStopped := true
+                      pendingFromWriter    := some u
+                      pendingFromRo        := none
+                      resumableOnActiveRo  := false
+                      resumableOnStopping  := false }
+                  else
+                    let r4 := addRef r3 wu
+                    if st.usePassive then
+                      { st with
+                        refused              := r4
+                        writableProbe        := false
+                        writableUid          := some u
+                        writerReadingStopped := false
+                        roUid                := none
+                        pendingFromWriter    := none
+                        pendingFromRo        := none
+                        resumableOnActiveRo  := false
+                        resumableOnStopping  := false }
+                    else
+                      { st with
+                        refused              := r4
+                        writableProbe        := false
+                        writableUid          := none
+                        writerReadingStopped := false
+                        roUid                := some u
+                        pendingFromWriter    := none
+                        pendingFromRo        := none
+                        resumableOnActiveRo  := false
+                        resumableOnStopping  := false }
+              | none =>
+                  if st.writableProbe then
+                    { st with
+                      refused             := r3
+                      roUid               := some u
+                      pendingFromWriter   := none
+                      pendingFromRo       := none
+                      resumableOnActiveRo := false
+                      resumableOnStopping := false }
+                  else if st.usePassive then
+                    { st with
+                      refused              := r3
+                      writableUid          := some u
+                      writerReadingStopped := false
+                      roUid                := none
+                      pendingFromWriter    := none
+                      pendingFromRo        := none
+                      resumableOnActiveRo  := false
+                      resumableOnStopping  := false }
+                  else
+                    { st with
+                      refused             := r3
+                      roUid               := some u
+                      pendingFromWriter   := none
+                      pendingFromRo       := none
+                      resumableOnActiveRo := false
+                      resumableOnStopping := false }
+        | none =>
+            match st.writableUid with
+            | some wu =>
+                if wu == u then
+                  { st with
+                    refused              := r2
+                    writerReadingStopped := true
+                    pendingFromWriter    := some u
+                    pendingFromRo        := none
+                    resumableOnActiveRo  := false
+                    resumableOnStopping  := false }
+                else
+                  let r3 := addRef r2 wu
+                  if st.usePassive then
+                    { st with
+                      refused              := r3
+                      writableUid          := some u
+                      writerReadingStopped := false
+                      pendingFromWriter    := none
+                      pendingFromRo        := none
+                      resumableOnActiveRo  := false
+                      resumableOnStopping  := false }
+                  else
+                    { st with
+                      refused              := r3
+                      writableUid          := none
+                      writerReadingStopped := false
+                      roUid                := some u
+                      pendingFromWriter    := none
+                      pendingFromRo        := none
+                      resumableOnActiveRo  := false
+                      resumableOnStopping  := false }
+            | none =>
+                if st.writableProbe then
+                  { st with
+                    refused             := r2
+                    roUid               := some u
+                    pendingFromWriter   := none
+                    pendingFromRo       := none
+                    resumableOnActiveRo := false
+                    resumableOnStopping := false }
+                else if st.usePassive then
+                  { st with
+                    refused              := r2
+                    writableUid          := some u
+                    writerReadingStopped := false
+                    pendingFromWriter    := none
+                    pendingFromRo        := none
+                    resumableOnActiveRo  := false
+                    resumableOnStopping  := false }
+                else
+                  { st with
+                    refused             := r2
+                    roUid               := some u
+                    pendingFromWriter   := none
+                    pendingFromRo       := none
+                    resumableOnActiveRo := false
+                    resumableOnStopping := false }
+  | AsyncEvent.completeStopReading =>
+      match st.pendingFromWriter with
+      | none => st
+      | some pu =>
+          if st.refused.contains pu then
+            let stopW := match st.writableUid with | some wu => st.refused.contains wu | none => false
+            { st with
+              writableUid          := if stopW then none else st.writableUid
+              writerReadingStopped := false
+              pendingFromWriter    := none }
+          else if !st.writableProbe && st.writableUid.isNone then
+            if st.usePassive then
+              { st with
+                writableUid          := some pu
+                writerReadingStopped := false
+                roUid                := none
+                pendingFromWriter    := none
+                resumableOnActiveRo  := false
+                resumableOnStopping  := false }
+            else
+              { st with
+                roUid               := some pu
+                pendingFromWriter   := none
+                resumableOnActiveRo := false
+                resumableOnStopping := false }
+          else
+            let bindRes := st.writableUid == some pu
+            { st with
+              roUid               := some pu
+              pendingFromWriter   := none
+              resumableOnActiveRo := bindRes
+              resumableOnStopping := if bindRes then false else st.resumableOnStopping }
+  | AsyncEvent.completeTakeOver =>
+      match st.roUid, st.pendingFromRo with
+      | some _, some pu =>
+          if st.refused.contains pu then
+            { st with
+              roUid                := none
+              pendingFromRo        := none
+              writerReadingStopped := if st.resumableOnActiveRo && !st.resumableOnStopping then false else st.writerReadingStopped
+              resumableOnActiveRo  := false }
+          else
+            { st with
+              roUid         := some pu
+              pendingFromRo := none }
+      | _, _ => st
+  | AsyncEvent.writableTransientFail =>
+      { st with
+        writableProbe        := false
+        writableUid          := none
+        writerReadingStopped := false
+        pendingFromWriter    := none
+        resumableOnActiveRo  := false
+        resumableOnStopping  := false }
+  | AsyncEvent.roSupervisorFail =>
+      if st.roUid.isNone then st
+      else
+        { st with
+          roUid               := none
+          resumableOnActiveRo := false
+          resumableOnStopping := st.resumableOnActiveRo || st.resumableOnStopping }
+  | AsyncEvent.stoppingRoTerminated =>
+      match st.pendingFromRo with
+      | some pu =>
+          if st.roUid.isSome then st
+          else if st.refused.contains pu then
+            let wake := st.resumableOnStopping && st.writableUid.isSome && st.pendingFromWriter.isNone
+            { st with
+              pendingFromRo        := none
+              writerReadingStopped := if wake then false else st.writerReadingStopped
+              resumableOnStopping  := false }
+          else if !st.writableProbe && st.writableUid.isNone && st.usePassive then
+            { st with
+              writableUid          := some pu
+              writerReadingStopped := false
+              pendingFromRo        := none
+              resumableOnActiveRo  := false
+              resumableOnStopping  := false }
+          else
+            let inherit := st.resumableOnStopping && (st.writableUid == some pu)
+            { st with
+              roUid                := some pu
+              pendingFromRo        := none
+              writerReadingStopped := if st.resumableOnStopping && !inherit then false else st.writerReadingStopped
+              resumableOnActiveRo  := inherit
+              resumableOnStopping  := false }
+      | none =>
+          if !st.resumableOnStopping then st
+          else if st.roUid.isSome && st.roUid == st.writableUid then
+            { st with
+              resumableOnActiveRo := true
+              resumableOnStopping := false }
+          else if st.pendingFromWriter.isSome && st.pendingFromWriter == st.writableUid then
+            { st with resumableOnStopping := false }
+          else
+            { st with
+              writerReadingStopped := false
+              resumableOnStopping  := false }
+
+def ValidAsync (st : AsyncState) : Prop :=
+  (∀ u, st.writableUid = some u → u ∉ st.refused) ∧
+  (∀ u, st.roUid = some u → u ∉ st.refused) ∧
+  (∀ u, st.pendingFromWriter = some u → u ∉ st.refused) ∧
+  (∀ u, st.pendingFromRo = some u → u ∉ st.refused) ∧
+  (∀ ru wu, st.roUid = some ru → st.writableUid = some wu → ru = wu) ∧
+  (∀ pu wu, st.pendingFromWriter = some pu → st.writableUid = some wu → pu = wu) ∧
+  (∀ pu, st.pendingFromWriter = some pu → st.writableUid = some pu ∧ st.roUid = none ∧ st.writerReadingStopped = true) ∧
+  (∀ pu ru, st.pendingFromRo = some pu → st.roUid = some ru → pu = ru) ∧
+  (∀ pu wu, st.pendingFromRo = some pu → st.writableUid = some wu → pu = wu) ∧
+  (st.pendingFromWriter = none ∨ st.pendingFromRo = none) ∧
+  (st.writableProbe = true → st.writableUid = none ∧ st.writerReadingStopped = false) ∧
+  (st.writableUid = none → st.writerReadingStopped = false ∧ st.resumableOnActiveRo = false ∧ st.resumableOnStopping = false) ∧
+  (st.resumableOnActiveRo = true → st.roUid.isSome ∧ st.roUid = st.writableUid ∧ st.writerReadingStopped = true) ∧
+  (st.resumableOnStopping = true → st.writableUid.isSome ∧ st.writerReadingStopped = true) ∧
+  (st.writerReadingStopped = true →
+    st.pendingFromWriter = st.writableUid ∨ st.resumableOnActiveRo = true ∨ st.resumableOnStopping = true)
+
+theorem initAsync_valid (usePassive : Bool) : ValidAsync (initAsync usePassive) := by
+  dsimp [ValidAsync, initAsync]
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, Or.inl rfl, ?_, ?_, ?_, ?_, ?_⟩
+  all_goals intros; try contradiction
+  · exact ⟨rfl, rfl, rfl⟩
+
+theorem not_mem_of_contains_false {xs : List Nat} {u : Nat} (h : xs.contains u = false) : u ∉ xs := by
+  intro hm
+  have hc : xs.contains u = true := List.elem_eq_true_of_mem hm
+  rw [hc] at h
+  contradiction
+
+theorem not_mem_fenceOptMismatch {ref : List Nat} {opt : Option Nat} {u : Nat}
+    (hu : u ∉ ref) : u ∉ fenceOptMismatch ref opt u := by
+  dsimp [fenceOptMismatch]
+  cases opt with
+  | none => exact hu
+  | some oldU =>
+      by_cases hEq : (oldU == u) = true
+      · simp [hEq, hu]
+      · have hEqF : (oldU == u) = false := Bool.eq_false_iff.mpr hEq
+        have hNe : u ≠ oldU := fun h => by subst h; simp at hEqF
+        simp only [hEqF, Bool.false_eq_true, ↓reduceIte]
+        intro hm
+        rw [mem_addRef] at hm
+        cases hm with
+        | inl h1 => exact hNe h1
+        | inr h2 => exact hu h2
+
+theorem stepAsync_preserves_valid (st : AsyncState) (ev : AsyncEvent) (hv : ValidAsync st) :
+    ValidAsync (stepAsync st ev) := by
+  rcases hv with ⟨hWQ, hRQ, hPWQ, hPRQ, hIso, hPWIso, hPWStrong, hPRIsoR, hPRIsoW, hOneP, hProbe, hNoW, hResA, hResS, hNoWedge⟩
+  cases ev with
+  | quarantineKnown u =>
+      dsimp [stepAsync]
+      have hWQ' : ∀ x, (if st.writableUid == some u then none else st.writableUid) = some x → x ∉ addRef st.refused u := by
+        intro x hx
+        by_cases hwu : (st.writableUid == some u) = true
+        · simp [hwu] at hx
+        · have hwuf : (st.writableUid == some u) = false := Bool.eq_false_iff.mpr hwu
+          simp [hwuf] at hx
+          intro hm; rw [mem_addRef] at hm
+          cases hm with
+          | inl hEq => subst hEq; rw [hx] at hwuf; simp at hwuf
+          | inr hIn => exact hWQ x hx hIn
+      have hRQ' : ∀ x, (if st.roUid == some u then none else st.roUid) = some x → x ∉ addRef st.refused u := by
+        intro x hx
+        by_cases hru : (st.roUid == some u) = true
+        · simp [hru] at hx
+        · have hruf : (st.roUid == some u) = false := Bool.eq_false_iff.mpr hru
+          simp [hruf] at hx
+          intro hm; rw [mem_addRef] at hm
+          cases hm with
+          | inl hEq => subst hEq; rw [hx] at hruf; simp at hruf
+          | inr hIn => exact hRQ x hx hIn
+      have hPWQ' : ∀ x, (if (st.writableUid == some u) || (st.pendingFromWriter == some u) then none else st.pendingFromWriter) = some x → x ∉ addRef st.refused u := by
+        intro x hx
+        by_cases hc : ((st.writableUid == some u) || (st.pendingFromWriter == some u)) = true
+        · simp [hc] at hx
+        · have hcf : ((st.writableUid == some u) || (st.pendingFromWriter == some u)) = false := Bool.eq_false_iff.mpr hc
+          simp [hcf] at hx
+          rcases Bool.or_eq_false_iff.mp hcf with ⟨_, hpf⟩
+          intro hm; rw [mem_addRef] at hm
+          cases hm with
+          | inl hEq => subst hEq; rw [hx] at hpf; simp at hpf
+          | inr hIn => exact hPWQ x hx hIn
+      have hPRQ' : ∀ x, (if (st.roUid == some u) || (st.pendingFromRo == some u) then none else st.pendingFromRo) = some x → x ∉ addRef st.refused u := by
+        intro x hx
+        by_cases hc : ((st.roUid == some u) || (st.pendingFromRo == some u)) = true
+        · simp [hc] at hx
+        · have hcf : ((st.roUid == some u) || (st.pendingFromRo == some u)) = false := Bool.eq_false_iff.mpr hc
+          simp [hcf] at hx
+          rcases Bool.or_eq_false_iff.mp hcf with ⟨_, hpf⟩
+          intro hm; rw [mem_addRef] at hm
+          cases hm with
+          | inl hEq => subst hEq; rw [hx] at hpf; simp at hpf
+          | inr hIn => exact hPRQ x hx hIn
+      by_cases hsw : (st.writableUid == some u) = true
+      · have hwuEq : st.writableUid = some u := eq_of_beq hsw
+        have hProbeF : st.writableProbe = false := by
+          by_cases hp : st.writableProbe = true
+          · have ⟨hn, _⟩ := hProbe hp; rw [hwuEq] at hn; contradiction
+          · exact Bool.eq_false_iff.mpr hp
+        simp only [hsw, Bool.true_or, ↓reduceIte]
+        dsimp only [ValidAsync]
+        refine ⟨?_, hRQ', ?_, hPRQ', ?_, ?_, ?_, ?_, ?_, Or.inl rfl, ?_, ?_, ?_, ?_, ?_⟩
+        · intro x hx; contradiction
+        · intro x hx; contradiction
+        · intro ru wu _ hwu; contradiction
+        · intro pu wu hpu _; contradiction
+        · intro pu hpu; contradiction
+        · intro pu ru hpu hru
+          by_cases hsr : (st.roUid == some u) = true
+          · simp [hsr] at hru
+          · have hsrf : (st.roUid == some u) = false := Bool.eq_false_iff.mpr hsr
+            simp [hsrf] at hru
+            by_cases hpr : (st.pendingFromRo == some u) = true
+            · simp [hsrf, hpr] at hpu
+            · have hprf : (st.pendingFromRo == some u) = false := Bool.eq_false_iff.mpr hpr
+              simp [hsrf, hprf] at hpu
+              exact hPRIsoR pu ru hpu hru
+        · intro pu wu _ hwu; contradiction
+        · intro hp; rw [hProbeF] at hp; contradiction
+        · intro _; exact ⟨rfl, rfl, rfl⟩
+        · intro h; contradiction
+        · intro h; contradiction
+        · intro h; contradiction
+      · have hswf : (st.writableUid == some u) = false := Bool.eq_false_iff.mpr hsw
+        cases hwOpt : st.writableUid with
+        | none =>
+            rcases hNoW hwOpt with ⟨hStopF, hResAF, hResSF⟩
+            have hPWF : st.pendingFromWriter = none := by
+              cases hpw : st.pendingFromWriter with
+              | none => rfl
+              | some pu => have ⟨hw', _, _⟩ := hPWStrong pu hpw; rw [hwOpt] at hw'; contradiction
+            have hNoneNe : (none == some u) = false := by rw [← hwOpt]; exact hswf
+            simp only [hwOpt, hNoneNe, hStopF, hResAF, hResSF, hPWF, Bool.false_or, Bool.or_self, Bool.false_and, Bool.false_eq_true, ↓reduceIte, ite_self]
+            dsimp only [ValidAsync]
+            refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, Or.inl rfl, ?_, ?_, ?_, ?_, ?_⟩
+            · intro x hx; simp at hx
+            · simpa [hwOpt, hswf] using hRQ'
+            · intro x hx; simp at hx
+            · simpa [hwOpt, hswf] using hPRQ'
+            · intro ru wu _ hwu; simp at hwu
+            · intro pu wu hpu _; simp at hpu
+            · intro pu hpu; simp at hpu
+            · intro pu ru hpu hru
+              by_cases hsr : (st.roUid == some u) = true
+              · simp [hsr] at hru
+              · have hsrf : (st.roUid == some u) = false := Bool.eq_false_iff.mpr hsr
+                simp [hsrf] at hru
+                by_cases hpr : (st.pendingFromRo == some u) = true
+                · simp [hsrf, hpr] at hpu
+                · have hprf : (st.pendingFromRo == some u) = false := Bool.eq_false_iff.mpr hpr
+                  simp [hsrf, hprf] at hpu
+                  exact hPRIsoR pu ru hpu hru
+            · intro pu wu _ hwu; simp at hwu
+            · intro _; refine ⟨by simp, by simp⟩
+            · intro _; refine ⟨by simp, rfl, by simp⟩
+            · intro h; contradiction
+            · intro h; simp at h
+            · intro h; simp at h
+        | some wu =>
+            have hwuNe : wu ≠ u := by
+              intro hEq; subst hEq; rw [hwOpt] at hswf; simp at hswf
+            have hsrf : (st.roUid == some u) = false := by
+              by_cases hsr : (st.roUid == some u) = true
+              · have hruEq : st.roUid = some u := eq_of_beq hsr
+                have := hIso u wu hruEq hwOpt
+                exact absurd this.symm hwuNe
+              · exact Bool.eq_false_iff.mpr hsr
+            have hpwf : (st.pendingFromWriter == some u) = false := by
+              by_cases hpw : (st.pendingFromWriter == some u) = true
+              · have hpuEq : st.pendingFromWriter = some u := eq_of_beq hpw
+                have := hPWIso u wu hpuEq hwOpt
+                exact absurd this.symm hwuNe
+              · exact Bool.eq_false_iff.mpr hpw
+            have hprf : (st.pendingFromRo == some u) = false := by
+              by_cases hpr : (st.pendingFromRo == some u) = true
+              · have hpuEq : st.pendingFromRo = some u := eq_of_beq hpr
+                have := hPRIsoW u wu hpuEq hwOpt
+                exact absurd this.symm hwuNe
+              · exact Bool.eq_false_iff.mpr hpr
+            have hProbeF : st.writableProbe = false := by
+              by_cases hp : st.writableProbe = true
+              · have ⟨hn, _⟩ := hProbe hp; rw [hwOpt] at hn; contradiction
+              · exact Bool.eq_false_iff.mpr hp
+            have hsw' : (some wu == some u) = false := by rw [← hwOpt]; exact hswf
+            simp only [hwOpt, hsw', hsrf, hpwf, hprf, Bool.or_self, Bool.false_and, Bool.false_eq_true, ↓reduceIte]; dsimp only [ValidAsync]
+            refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, hOneP, ?_, ?_, ?_, ?_, ?_⟩
+            · simpa [hwOpt, hsw'] using hWQ'
+            · simpa [hsrf] using hRQ'
+            · simpa [hwOpt, hsw', hpwf] using hPWQ'
+            · simpa [hsrf, hprf] using hPRQ'
+            · simpa [hwOpt] using hIso
+            · simpa [hwOpt] using hPWIso
+            · simpa [hwOpt] using hPWStrong
+            · exact hPRIsoR
+            · simpa [hwOpt] using hPRIsoW
+            · intro hp; rw [hProbeF] at hp; contradiction
+            · intro h; contradiction
+            · rw [hwOpt] at hResA; exact hResA
+            · rw [hwOpt] at hResS; exact hResS
+            · rw [hwOpt] at hNoWedge; exact hNoWedge
+  | quarantineUnknown =>
+      dsimp [stepAsync, ValidAsync]
+      refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, Or.inl rfl, ?_, ?_, ?_, ?_, ?_⟩
+      all_goals intros; try contradiction
+      · exact ⟨rfl, rfl, rfl⟩
+  | outboundSendProbe =>
+      dsimp [stepAsync]
+      by_cases hc : (!st.writableProbe && st.writableUid.isNone) = true
+      · have hc' := hc; simp only [Bool.and_eq_true] at hc'; rcases hc' with ⟨_, hwNoneB⟩
+        have hwNone : st.writableUid = none := Option.isNone_iff_eq_none.mp hwNoneB
+        rcases hNoW hwNone with ⟨_, hRA, hRS⟩
+        have hPWNone : st.pendingFromWriter = none := by
+          cases hpw : st.pendingFromWriter with
+          | none => rfl
+          | some pu => have ⟨hw', _, _⟩ := hPWStrong pu hpw; rw [hwNone] at hw'; contradiction
+        simp only [hc, ↓reduceIte]; simp only [hwNone, hRA, hRS, hPWNone]; dsimp only [ValidAsync]
+        refine ⟨?_, hRQ, ?_, hPRQ, ?_, ?_, ?_, hPRIsoR, ?_, Or.inl rfl, ?_, ?_, ?_, ?_, ?_⟩
+        all_goals intros; try contradiction
+        · exact ⟨rfl, rfl⟩
+        · exact ⟨rfl, rfl, rfl⟩
+      · have hcf : (!st.writableProbe && st.writableUid.isNone) = false := Bool.eq_false_iff.mpr hc
+        simp only [hcf, Bool.false_eq_true, ↓reduceIte]
+        exact ⟨hWQ, hRQ, hPWQ, hPRQ, hIso, hPWIso, hPWStrong, hPRIsoR, hPRIsoW, hOneP, hProbe, hNoW, hResA, hResS, hNoWedge⟩
+  | outboundGotUid u =>
+      dsimp [stepAsync]
+      by_cases hAct : (st.writableProbe || st.writableUid.isSome) = true
+      · simp only [hAct, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+        by_cases hRef : st.refused.contains u = true
+        · simp only [hRef, ↓reduceIte]; dsimp only [ValidAsync]
+          refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, Or.inl rfl, ?_, ?_, ?_, ?_, ?_⟩
+          · intro x hx; contradiction
+          · intro x hx
+            by_cases hru : (st.roUid == some u) = true
+            · simp [hru] at hx
+            · have hruf : (st.roUid == some u) = false := Bool.eq_false_iff.mpr hru
+              simp [hruf] at hx
+              exact hRQ x hx
+          · intro x hx; contradiction
+          · intro x hx
+            by_cases hc : ((st.roUid == some u) || (st.pendingFromRo == some u)) = true
+            · simp [hc] at hx
+            · have hcf : ((st.roUid == some u) || (st.pendingFromRo == some u)) = false := Bool.eq_false_iff.mpr hc
+              simp [hcf] at hx
+              exact hPRQ x hx
+          · intro ru wu _ hwu; contradiction
+          · intro pu wu hpu _; contradiction
+          · intro pu hpu; contradiction
+          · intro pu ru hpu hru
+            by_cases hsr : (st.roUid == some u) = true
+            · simp [hsr] at hru
+            · have hsrf : (st.roUid == some u) = false := Bool.eq_false_iff.mpr hsr
+              simp [hsrf] at hru
+              by_cases hpr : (st.pendingFromRo == some u) = true
+              · simp [hsrf, hpr] at hpu
+              · have hprf : (st.pendingFromRo == some u) = false := Bool.eq_false_iff.mpr hpr
+                simp [hsrf, hprf] at hpu
+                exact hPRIsoR pu ru hpu hru
+          · intro pu wu _ hwu; contradiction
+          · intro h; contradiction
+          · intro _; exact ⟨rfl, rfl, rfl⟩
+          · intro h; contradiction
+          · intro h; contradiction
+          · intro h; contradiction
+        · have hRefF : st.refused.contains u = false := Bool.eq_false_iff.mpr hRef
+          have huNotIn : u ∉ st.refused := not_mem_of_contains_false hRefF
+          have huNotIn4 : u ∉ fenceOptMismatch (fenceOptMismatch (fenceOptMismatch (fenceOptMismatch st.refused st.writableUid u) st.roUid u) st.pendingFromWriter u) st.pendingFromRo u :=
+            not_mem_fenceOptMismatch (not_mem_fenceOptMismatch (not_mem_fenceOptMismatch (not_mem_fenceOptMismatch huNotIn)))
+          simp only [hRefF, Bool.false_eq_true, ↓reduceIte]; dsimp only [ValidAsync]
+          refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, Or.inl rfl, ?_, ?_, ?_, ?_, ?_⟩
+          · intro x hx; injection hx with hx'; subst hx'; exact huNotIn4
+          · intro x hx
+            by_cases hkr : (st.roUid == some u) = true
+            · simp [hkr] at hx
+              have hruEq : st.roUid = some u := eq_of_beq hkr
+              rw [hruEq] at hx; injection hx with hx'; subst hx'; exact huNotIn4
+            · have hkrf : (st.roUid == some u) = false := Bool.eq_false_iff.mpr hkr
+              simp [hkrf] at hx
+          · intro x hx; contradiction
+          · intro x hx
+            by_cases hkp : (st.pendingFromRo == some u) = true
+            · simp [hkp] at hx
+              have hpuEq : st.pendingFromRo = some u := eq_of_beq hkp
+              rw [hpuEq] at hx; injection hx with hx'; subst hx'; exact huNotIn4
+            · have hkpf : (st.pendingFromRo == some u) = false := Bool.eq_false_iff.mpr hkp
+              simp [hkpf] at hx
+          · intro ru wu hru hwu
+            injection hwu with hwu'; subst hwu'
+            by_cases hkr : (st.roUid == some u) = true
+            · simp [hkr] at hru
+              have hruEq : st.roUid = some u := eq_of_beq hkr
+              rw [hruEq] at hru; injection hru with hru'; exact hru'.symm
+            · have hkrf : (st.roUid == some u) = false := Bool.eq_false_iff.mpr hkr
+              simp [hkrf] at hru
+          · intro pu wu hpu _; contradiction
+          · intro pu hpu; contradiction
+          · intro pu ru hpu hru
+            by_cases hkr : (st.roUid == some u) = true
+            · simp [hkr] at hru
+              have hruEq : st.roUid = some u := eq_of_beq hkr
+              rw [hruEq] at hru; injection hru with hru'
+              by_cases hkp : (st.pendingFromRo == some u) = true
+              · simp [hkp] at hpu
+                have hpuEq : st.pendingFromRo = some u := eq_of_beq hkp
+                rw [hpuEq] at hpu; injection hpu with hpu'
+                exact hpu'.symm.trans hru'
+              · have hkpf : (st.pendingFromRo == some u) = false := Bool.eq_false_iff.mpr hkp
+                simp [hkpf] at hpu
+            · have hkrf : (st.roUid == some u) = false := Bool.eq_false_iff.mpr hkr
+              simp [hkrf] at hru
+          · intro pu wu hpu hwu
+            injection hwu with hwu'
+            by_cases hkp : (st.pendingFromRo == some u) = true
+            · simp [hkp] at hpu
+              have hpuEq : st.pendingFromRo = some u := eq_of_beq hkp
+              rw [hpuEq] at hpu; injection hpu with hpu'
+              exact hpu'.symm.trans hwu'
+            · have hkpf : (st.pendingFromRo == some u) = false := Bool.eq_false_iff.mpr hkp
+              simp [hkpf] at hpu
+          · intro h; contradiction
+          · intro h; contradiction
+          · intro h; contradiction
+          · intro h; contradiction
+          · intro h; contradiction
+      · have hActF : (st.writableProbe || st.writableUid.isSome) = false := Bool.eq_false_iff.mpr hAct
+        simp only [hActF, Bool.not_false, ↓reduceIte]
+        exact ⟨hWQ, hRQ, hPWQ, hPRQ, hIso, hPWIso, hPWStrong, hPRIsoR, hPRIsoW, hOneP, hProbe, hNoW, hResA, hResS, hNoWedge⟩
+  | inboundConnect u =>
+      dsimp [stepAsync]
+      by_cases hRef : st.refused.contains u = true
+      · simp only [hRef, ↓reduceIte]
+        exact ⟨hWQ, hRQ, hPWQ, hPRQ, hIso, hPWIso, hPWStrong, hPRIsoR, hPRIsoW, hOneP, hProbe, hNoW, hResA, hResS, hNoWedge⟩
+      · have hRefF : st.refused.contains u = false := Bool.eq_false_iff.mpr hRef
+        have huNotIn : u ∉ st.refused := not_mem_of_contains_false hRefF
+        have huNotIn2 : u ∉ fenceOptMismatch (fenceOptMismatch st.refused st.pendingFromWriter u) st.pendingFromRo u :=
+          not_mem_fenceOptMismatch (not_mem_fenceOptMismatch huNotIn)
+        simp only [hRefF, Bool.false_eq_true, ↓reduceIte]
+        cases hRo : st.roUid with
+        | some ru =>
+            by_cases hSameR : (ru == u) = true
+            · have hruEq : ru = u := eq_of_beq hSameR
+              subst hruEq
+              simp only [beq_self_eq_true, ↓reduceIte]
+              have huNotIn3 : ru ∉ fenceOptMismatch (fenceOptMismatch (fenceOptMismatch st.refused st.pendingFromWriter ru) st.pendingFromRo ru) st.writableUid ru :=
+                not_mem_fenceOptMismatch huNotIn2
+              by_cases hkw : (st.writableUid == some ru) = true
+              · have hwuEq : st.writableUid = some ru := eq_of_beq hkw
+                have hProbeF : st.writableProbe = false := by
+                  by_cases hp : st.writableProbe = true
+                  · have ⟨hn, _⟩ := hProbe hp; rw [hwuEq] at hn; contradiction
+                  · exact Bool.eq_false_iff.mpr hp
+                have hPWF : st.pendingFromWriter = none := by
+                  cases hpw : st.pendingFromWriter with
+                  | none => rfl
+                  | some pu => have ⟨_, hrn, _⟩ := hPWStrong pu hpw; rw [hRo] at hrn; contradiction
+                rw [hwuEq] at huNotIn3
+                simp only [hwuEq, hRo, beq_self_eq_true, ↓reduceIte]
+                dsimp only [ValidAsync]
+                refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, Or.inl rfl, ?_, ?_, ?_, ?_, ?_⟩
+                · intro x hx; injection hx with hx'; subst hx'; exact huNotIn3
+                · intro x hx; injection hx with hx'; subst hx'; exact huNotIn3
+                · intro x hx; contradiction
+                · intro x hx; injection hx with hx'; subst hx'; exact huNotIn3
+                · intro a b ha hb; injection ha with ha'; injection hb with hb'; exact ha'.symm.trans hb'
+                · intro pu wu hpu _; contradiction
+                · intro pu hpu; contradiction
+                · intro a b ha hb; injection ha with ha'; injection hb with hb'; exact ha'.symm.trans hb'
+                · intro a b ha hb; injection ha with ha'; injection hb with hb'; exact ha'.symm.trans hb'
+                · intro hp; rw [hProbeF] at hp; contradiction
+                · intro h; contradiction
+                · intro hra
+                  have ⟨_, _, hst⟩ := hResA hra
+                  exact ⟨rfl, rfl, hst⟩
+                · intro hrs
+                  have ⟨_, hst⟩ := hResS hrs
+                  exact ⟨rfl, hst⟩
+                · intro hst
+                  rcases hNoWedge hst with hpw | hra | hrs
+                  · rw [hPWF, hwuEq] at hpw; contradiction
+                  · exact Or.inr (Or.inl hra)
+                  · exact Or.inr (Or.inr hrs)
+              · have hkwf : (st.writableUid == some ru) = false := Bool.eq_false_iff.mpr hkw
+                simp only [hkwf, Bool.false_eq_true, ↓reduceIte, hRo]; dsimp only [ValidAsync]
+                refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, Or.inl rfl, ?_, ?_, ?_, ?_, ?_⟩
+                · intro x hx; contradiction
+                · intro x hx; injection hx with hx'; subst hx'; exact huNotIn3
+                · intro x hx; contradiction
+                · intro x hx; injection hx with hx'; subst hx'; exact huNotIn3
+                · intro a b _ hb; contradiction
+                · intro a b ha _; contradiction
+                · intro a ha; contradiction
+                · intro a b ha hb; injection ha with ha'; injection hb with hb'; exact ha'.symm.trans hb'
+                · intro a b _ hb; contradiction
+                · intro _; exact ⟨rfl, rfl⟩
+                · intro _; exact ⟨rfl, rfl, rfl⟩
+                · intro h; contradiction
+                · intro h; contradiction
+                · intro h; contradiction
+            · have hSameRF : (ru == u) = false := Bool.eq_false_iff.mpr hSameR
+              have hruNe : u ≠ ru := fun h => by subst h; simp at hSameRF
+              have huNotIn3 : u ∉ addRef (fenceOptMismatch (fenceOptMismatch st.refused st.pendingFromWriter u) st.pendingFromRo u) ru := by
+                intro hm; rw [mem_addRef] at hm
+                cases hm with | inl h1 => exact hruNe h1 | inr h2 => exact huNotIn2 h2
+              simp only [hSameRF, Bool.false_eq_true, ↓reduceIte]
+              cases hW : st.writableUid with
+              | some wu =>
+                  have hProbeF : st.writableProbe = false := by
+                    by_cases hp : st.writableProbe = true
+                    · have ⟨hn, _⟩ := hProbe hp; rw [hW] at hn; contradiction
+                    · exact Bool.eq_false_iff.mpr hp
+                  by_cases hwuU : (wu == u) = true
+                  · have hwuEq : wu = u := eq_of_beq hwuU
+                    subst hwuEq
+                    simp only [beq_self_eq_true, ↓reduceIte, hW]; dsimp only [ValidAsync]
+                    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, Or.inr rfl, ?_, ?_, ?_, ?_, ?_⟩
+                    · intro x hx; injection hx with hx'; subst hx'; exact huNotIn3
+                    · intro x hx; contradiction
+                    · intro x hx; injection hx with hx'; subst hx'; exact huNotIn3
+                    · intro x hx; contradiction
+                    · intro a b ha _; contradiction
+                    · intro a b ha hb; injection ha with ha'; injection hb with hb'; exact ha'.symm.trans hb'
+                    · intro a ha; injection ha with ha'; subst ha'; exact ⟨rfl, rfl, rfl⟩
+                    · intro a b ha _; contradiction
+                    · intro a b ha _; contradiction
+                    · intro hp; rw [hProbeF] at hp; contradiction
+                    · intro h; contradiction
+                    · intro h; contradiction
+                    · intro h; contradiction
+                    · intro _; exact Or.inl rfl
+                  · have hwuUF : (wu == u) = false := Bool.eq_false_iff.mpr hwuU
+                    have hwuNe : u ≠ wu := fun h => by subst h; simp at hwuUF
+                    have huNotIn4 : u ∉ addRef (addRef (fenceOptMismatch (fenceOptMismatch st.refused st.pendingFromWriter u) st.pendingFromRo u) ru) wu := by
+                      intro hm; rw [mem_addRef] at hm
+                      cases hm with | inl h1 => exact hwuNe h1 | inr h2 => exact huNotIn3 h2
+                    simp only [hwuUF, Bool.false_eq_true, ↓reduceIte]
+                    cases hPass : st.usePassive <;> (simp only [Bool.false_eq_true, ↓reduceIte]; dsimp only [ValidAsync])
+                    · refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, Or.inl rfl, ?_, ?_, ?_, ?_, ?_⟩
+                      · intro x hx; contradiction
+                      · intro x hx; injection hx with hx'; subst hx'; exact huNotIn4
+                      · intro x hx; contradiction
+                      · intro x hx; contradiction
+                      · intro a b _ hb; contradiction
+                      · intro a b ha _; contradiction
+                      · intro a ha; contradiction
+                      · intro a b ha _; contradiction
+                      · intro a b ha _; contradiction
+                      · intro h; contradiction
+                      · intro _; exact ⟨rfl, rfl, rfl⟩
+                      · intro h; contradiction
+                      · intro h; contradiction
+                      · intro h; contradiction
+                    · refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, Or.inl rfl, ?_, ?_, ?_, ?_, ?_⟩
+                      · intro x hx; injection hx with hx'; subst hx'; exact huNotIn4
+                      · intro x hx; contradiction
+                      · intro x hx; contradiction
+                      · intro x hx; contradiction
+                      · intro a b ha _; contradiction
+                      · intro a b ha _; contradiction
+                      · intro a ha; contradiction
+                      · intro a b ha _; contradiction
+                      · intro a b ha _; contradiction
+                      · intro h; contradiction
+                      · intro h; contradiction
+                      · intro h; contradiction
+                      · intro h; contradiction
+                      · intro h; contradiction
+              | none =>
+                  rcases hNoW hW with ⟨hStopF, _, _⟩
+                  by_cases hPr : st.writableProbe = true
+                  · simp only [hPr, ↓reduceIte, hW, hStopF]; dsimp only [ValidAsync]
+                    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, Or.inl rfl, ?_, ?_, ?_, ?_, ?_⟩
+                    · intro x hx; contradiction
+                    · intro x hx; injection hx with hx'; subst hx'; exact huNotIn3
+                    · intro x hx; contradiction
+                    · intro x hx; contradiction
+                    · intro a b _ hb; contradiction
+                    · intro a b ha _; contradiction
+                    · intro a ha; contradiction
+                    · intro a b ha _; contradiction
+                    · intro a b ha _; contradiction
+                    · intro _; exact ⟨rfl, rfl⟩
+                    · intro _; exact ⟨rfl, rfl, rfl⟩
+                    · intro h; contradiction
+                    · intro h; contradiction
+                    · intro h; contradiction
+                  · have hPrF : st.writableProbe = false := Bool.eq_false_iff.mpr hPr
+                    simp only [hPrF, Bool.false_eq_true, ↓reduceIte]
+                    cases hPass : st.usePassive <;> (simp only [Bool.false_eq_true, ↓reduceIte, hW, hStopF, hPrF]; dsimp only [ValidAsync])
+                    · refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, Or.inl rfl, ?_, ?_, ?_, ?_, ?_⟩
+                      · intro x hx; contradiction
+                      · intro x hx; injection hx with hx'; subst hx'; exact huNotIn3
+                      · intro x hx; contradiction
+                      · intro x hx; contradiction
+                      · intro a b _ hb; contradiction
+                      · intro a b ha _; contradiction
+                      · intro a ha; contradiction
+                      · intro a b ha _; contradiction
+                      · intro a b ha _; contradiction
+                      · intro h; contradiction
+                      · intro _; exact ⟨rfl, rfl, rfl⟩
+                      · intro h; contradiction
+                      · intro h; contradiction
+                      · intro h; contradiction
+                    · refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, Or.inl rfl, ?_, ?_, ?_, ?_, ?_⟩
+                      · intro x hx; injection hx with hx'; subst hx'; exact huNotIn3
+                      · intro x hx; contradiction
+                      · intro x hx; contradiction
+                      · intro x hx; contradiction
+                      · intro a b ha _; contradiction
+                      · intro a b ha _; contradiction
+                      · intro a ha; contradiction
+                      · intro a b ha _; contradiction
+                      · intro a b ha _; contradiction
+                      · intro h; contradiction
+                      · intro h; contradiction
+                      · intro h; contradiction
+                      · intro h; contradiction
+                      · intro h; contradiction
+        | none =>
+            cases hW : st.writableUid with
+            | some wu =>
+                have hProbeF : st.writableProbe = false := by
+                  by_cases hp : st.writableProbe = true
+                  · have ⟨hn, _⟩ := hProbe hp; rw [hW] at hn; contradiction
+                  · exact Bool.eq_false_iff.mpr hp
+                by_cases hwuU : (wu == u) = true
+                · have hwuEq : wu = u := eq_of_beq hwuU
+                  subst hwuEq
+                  simp only [beq_self_eq_true, ↓reduceIte, hW, hRo, hProbeF]; dsimp only [ValidAsync]
+                  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, Or.inr rfl, ?_, ?_, ?_, ?_, ?_⟩
+                  · intro x hx; injection hx with hx'; subst hx'; exact huNotIn2
+                  · intro x hx; contradiction
+                  · intro x hx; injection hx with hx'; subst hx'; exact huNotIn2
+                  · intro x hx; contradiction
+                  · intro a b ha _; contradiction
+                  · intro a b ha hb; injection ha with ha'; injection hb with hb'; exact ha'.symm.trans hb'
+                  · intro a ha; injection ha with ha'; subst ha'; exact ⟨rfl, rfl, rfl⟩
+                  · intro a b ha _; contradiction
+                  · intro a b ha _; contradiction
+                  · intro h; contradiction
+                  · intro h; contradiction
+                  · intro h; contradiction
+                  · intro h; contradiction
+                  · intro _; exact Or.inl rfl
+                · have hwuUF : (wu == u) = false := Bool.eq_false_iff.mpr hwuU
+                  have hwuNe : u ≠ wu := fun h => by subst h; simp at hwuUF
+                  have huNotIn3 : u ∉ addRef (fenceOptMismatch (fenceOptMismatch st.refused st.pendingFromWriter u) st.pendingFromRo u) wu := by
+                    intro hm; rw [mem_addRef] at hm
+                    cases hm with | inl h1 => exact hwuNe h1 | inr h2 => exact huNotIn2 h2
+                  simp only [hwuUF, Bool.false_eq_true, ↓reduceIte]
+                  cases hPass : st.usePassive <;> (simp only [Bool.false_eq_true, ↓reduceIte, hRo, hProbeF]; dsimp only [ValidAsync])
+                  · refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, Or.inl rfl, ?_, ?_, ?_, ?_, ?_⟩
+                    · intro x hx; contradiction
+                    · intro x hx; injection hx with hx'; subst hx'; exact huNotIn3
+                    · intro x hx; contradiction
+                    · intro x hx; contradiction
+                    · intro a b _ hb; contradiction
+                    · intro a b ha _; contradiction
+                    · intro a ha; contradiction
+                    · intro a b ha _; contradiction
+                    · intro a b ha _; contradiction
+                    · intro h; contradiction
+                    · intro _; exact ⟨rfl, rfl, rfl⟩
+                    · intro h; contradiction
+                    · intro h; contradiction
+                    · intro h; contradiction
+                  · refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, Or.inl rfl, ?_, ?_, ?_, ?_, ?_⟩
+                    · intro x hx; injection hx with hx'; subst hx'; exact huNotIn3
+                    · intro x hx; contradiction
+                    · intro x hx; contradiction
+                    · intro x hx; contradiction
+                    · intro a b ha _; contradiction
+                    · intro a b ha _; contradiction
+                    · intro a ha; contradiction
+                    · intro a b ha _; contradiction
+                    · intro a b ha _; contradiction
+                    · intro h; contradiction
+                    · intro h; contradiction
+                    · intro h; contradiction
+                    · intro h; contradiction
+                    · intro h; contradiction
+            | none =>
+                rcases hNoW hW with ⟨hStopF, _, _⟩
+                by_cases hPr : st.writableProbe = true
+                · simp only [hPr, ↓reduceIte, hW, hStopF]; dsimp only [ValidAsync]
+                  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, Or.inl rfl, ?_, ?_, ?_, ?_, ?_⟩
+                  · intro x hx; contradiction
+                  · intro x hx; injection hx with hx'; subst hx'; exact huNotIn2
+                  · intro x hx; contradiction
+                  · intro x hx; contradiction
+                  · intro a b _ hb; contradiction
+                  · intro a b ha _; contradiction
+                  · intro a ha; contradiction
+                  · intro a b ha _; contradiction
+                  · intro a b ha _; contradiction
+                  · intro _; exact ⟨rfl, rfl⟩
+                  · intro _; exact ⟨rfl, rfl, rfl⟩
+                  · intro h; contradiction
+                  · intro h; contradiction
+                  · intro h; contradiction
+                · have hPrF : st.writableProbe = false := Bool.eq_false_iff.mpr hPr
+                  simp only [hPrF, Bool.false_eq_true, ↓reduceIte]
+                  cases hPass : st.usePassive <;> (simp only [Bool.false_eq_true, ↓reduceIte, hW, hRo, hStopF, hPrF]; dsimp only [ValidAsync])
+                  · refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, Or.inl rfl, ?_, ?_, ?_, ?_, ?_⟩
+                    · intro x hx; contradiction
+                    · intro x hx; injection hx with hx'; subst hx'; exact huNotIn2
+                    · intro x hx; contradiction
+                    · intro x hx; contradiction
+                    · intro a b _ hb; contradiction
+                    · intro a b ha _; contradiction
+                    · intro a ha; contradiction
+                    · intro a b ha _; contradiction
+                    · intro a b ha _; contradiction
+                    · intro h; contradiction
+                    · intro _; exact ⟨rfl, rfl, rfl⟩
+                    · intro h; contradiction
+                    · intro h; contradiction
+                    · intro h; contradiction
+                  · refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, Or.inl rfl, ?_, ?_, ?_, ?_, ?_⟩
+                    · intro x hx; injection hx with hx'; subst hx'; exact huNotIn2
+                    · intro x hx; contradiction
+                    · intro x hx; contradiction
+                    · intro x hx; contradiction
+                    · intro a b ha _; contradiction
+                    · intro a b ha _; contradiction
+                    · intro a ha; contradiction
+                    · intro a b ha _; contradiction
+                    · intro a b ha _; contradiction
+                    · intro h; contradiction
+                    · intro h; contradiction
+                    · intro h; contradiction
+                    · intro h; contradiction
+                    · intro h; contradiction
+  | completeStopReading =>
+      dsimp [stepAsync]
+      cases hPW : st.pendingFromWriter with
+      | none =>
+          exact ⟨hWQ, hRQ, hPWQ, hPRQ, hIso, hPWIso, hPWStrong, hPRIsoR, hPRIsoW, hOneP, hProbe, hNoW, hResA, hResS, hNoWedge⟩
+      | some pu =>
+          have ⟨hWpu, _, hStopT⟩ := hPWStrong pu hPW
+          have hpuNotIn : pu ∉ st.refused := hPWQ pu hPW
+          have hRefF : st.refused.contains pu = false := by
+            by_cases hc : st.refused.contains pu = true
+            · exact absurd (List.mem_of_elem_eq_true hc) hpuNotIn
+            · exact Bool.eq_false_iff.mpr hc
+          have hPRNone : st.pendingFromRo = none := by
+            cases hOneP with
+            | inl h1 => rw [hPW] at h1; contradiction
+            | inr h2 => exact h2
+          have hProbeF : st.writableProbe = false := by
+            by_cases hp : st.writableProbe = true
+            · have ⟨hn, _⟩ := hProbe hp; rw [hWpu] at hn; contradiction
+            · exact Bool.eq_false_iff.mpr hp
+          simp only [hRefF, Bool.false_eq_true, ↓reduceIte, hWpu, Option.isNone_some, Bool.and_false, beq_self_eq_true, hPRNone, hProbeF, hStopT]; dsimp only [ValidAsync]
+          refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, Or.inl rfl, ?_, ?_, ?_, ?_, ?_⟩
+          · intro x hx; injection hx with hx'; subst hx'; exact hpuNotIn
+          · intro x hx; injection hx with hx'; subst hx'; exact hpuNotIn
+          · intro x hx; contradiction
+          · intro x hx; contradiction
+          · intro a b ha hb; injection ha with ha'; injection hb with hb'; exact ha'.symm.trans hb'
+          · intro a b ha _; contradiction
+          · intro a ha; contradiction
+          · intro a b ha _; contradiction
+          · intro a b ha _; contradiction
+          · intro h; contradiction
+          · intro h; contradiction
+          · intro _; exact ⟨rfl, rfl, rfl⟩
+          · intro h; contradiction
+          · intro _; exact Or.inr (Or.inl rfl)
+  | completeTakeOver =>
+      dsimp [stepAsync]
+      cases hRo : st.roUid with
+      | none =>
+          exact ⟨hWQ, hRQ, hPWQ, hPRQ, hIso, hPWIso, hPWStrong, hPRIsoR, hPRIsoW, hOneP, hProbe, hNoW, hResA, hResS, hNoWedge⟩
+      | some ru =>
+          cases hPR : st.pendingFromRo with
+          | none =>
+              exact ⟨hWQ, hRQ, hPWQ, hPRQ, hIso, hPWIso, hPWStrong, hPRIsoR, hPRIsoW, hOneP, hProbe, hNoW, hResA, hResS, hNoWedge⟩
+          | some pu =>
+              have hpuEqRu : pu = ru := hPRIsoR pu ru hPR hRo
+              subst hpuEqRu
+              have hpuNotIn : pu ∉ st.refused := hPRQ pu hPR
+              have hRefF : st.refused.contains pu = false := by
+                by_cases hc : st.refused.contains pu = true
+                · exact absurd (List.mem_of_elem_eq_true hc) hpuNotIn
+                · exact Bool.eq_false_iff.mpr hc
+              have hPWNone : st.pendingFromWriter = none := by
+                cases hOneP with
+                | inl h1 => exact h1
+                | inr h2 => rw [hPR] at h2; contradiction
+              simp only [hRefF, Bool.false_eq_true, ↓reduceIte, hPWNone]; dsimp only [ValidAsync]
+              refine ⟨hWQ, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, Or.inl rfl, hProbe, hNoW, ?_, hResS, ?_⟩
+              · intro x hx; injection hx with hx'; subst hx'; exact hpuNotIn
+              · intro x hx; contradiction
+              · intro x hx; contradiction
+              · intro a b ha hb; injection ha with ha'; subst ha'; exact hIso pu b hRo hb
+              · intro a b ha _; contradiction
+              · intro a ha; contradiction
+              · intro a b ha _; contradiction
+              · intro a b ha _; contradiction
+              · intro hra; have ⟨_, hEq, hst⟩ := hResA hra; rw [hRo] at hEq; exact ⟨rfl, hEq, hst⟩
+              · intro hst
+                rcases hNoWedge hst with hpw | hra | hrs
+                · rw [hPWNone] at hpw
+                  exact Or.inl hpw
+                · exact Or.inr (Or.inl hra)
+                · exact Or.inr (Or.inr hrs)
+  | writableTransientFail =>
+      dsimp [stepAsync, ValidAsync]
+      refine ⟨?_, hRQ, ?_, hPRQ, ?_, ?_, ?_, hPRIsoR, ?_, Or.inl rfl, ?_, ?_, ?_, ?_, ?_⟩
+      all_goals intros; try contradiction
+      · exact ⟨rfl, rfl, rfl⟩
+  | roSupervisorFail =>
+      dsimp [stepAsync]
+      cases hRo : st.roUid with
+      | none =>
+          simp only [Option.isNone_none, ↓reduceIte]
+          exact ⟨hWQ, hRQ, hPWQ, hPRQ, hIso, hPWIso, hPWStrong, hPRIsoR, hPRIsoW, hOneP, hProbe, hNoW, hResA, hResS, hNoWedge⟩
+      | some ru =>
+          have hPWNone : st.pendingFromWriter = none := by
+            cases hpw : st.pendingFromWriter with
+            | none => rfl
+            | some pu => have ⟨_, hrn, _⟩ := hPWStrong pu hpw; rw [hRo] at hrn; contradiction
+          simp only [Option.isNone_some, Bool.false_eq_true, ↓reduceIte, hPWNone]; dsimp only [ValidAsync]
+          refine ⟨hWQ, ?_, ?_, hPRQ, ?_, ?_, ?_, ?_, hPRIsoW, Or.inl rfl, hProbe, ?_, ?_, ?_, ?_⟩
+          · intro x hx; contradiction
+          · intro x hx; contradiction
+          · intro a b ha _; contradiction
+          · intro a b ha _; contradiction
+          · intro a ha; contradiction
+          · intro a b _ hb; contradiction
+          · intro hwn
+            rcases hNoW hwn with ⟨hsf, hraf, hrsf⟩
+            simp [hsf, hraf, hrsf]
+          · intro h; contradiction
+          · intro hor
+            simp only [Bool.or_eq_true] at hor
+            rcases hor with hra | hrs
+            · have ⟨_, hEq, hst⟩ := hResA hra
+              rw [hRo] at hEq
+              refine ⟨?_, hst⟩
+              rw [← hEq]; simp
+            · exact hResS hrs
+          · intro hst
+            rcases hNoWedge hst with hpw | hra | hrs
+            · rw [hPWNone] at hpw
+              rcases hNoW hpw.symm with ⟨hsf, _, _⟩
+              rw [hsf] at hst; contradiction
+            · simp [hra]
+            · simp [hrs]
+  | stoppingRoTerminated =>
+      dsimp [stepAsync]
+      cases hPR : st.pendingFromRo with
+      | some pu =>
+          have hpuNotIn : pu ∉ st.refused := hPRQ pu hPR
+          have hRefF : st.refused.contains pu = false := by
+            by_cases hc : st.refused.contains pu = true
+            · exact absurd (List.mem_of_elem_eq_true hc) hpuNotIn
+            · exact Bool.eq_false_iff.mpr hc
+          have hPWNone : st.pendingFromWriter = none := by
+            cases hOneP with
+            | inl h1 => exact h1
+            | inr h2 => rw [hPR] at h2; contradiction
+          cases hRo : st.roUid with
+          | some _ =>
+              simp only [Option.isSome_some, ↓reduceIte]
+              exact ⟨hWQ, hRQ, hPWQ, hPRQ, hIso, hPWIso, hPWStrong, hPRIsoR, hPRIsoW, hOneP, hProbe, hNoW, hResA, hResS, hNoWedge⟩
+          | none =>
+              have hRAF : st.resumableOnActiveRo = false := by
+                by_cases hra : st.resumableOnActiveRo = true
+                · have ⟨hsm, _, _⟩ := hResA hra; rw [hRo] at hsm; contradiction
+                · exact Bool.eq_false_iff.mpr hra
+              simp only [Option.isSome_none, Bool.false_eq_true, ↓reduceIte, hRefF]
+              cases hW : st.writableUid with
+              | none =>
+                  rcases hNoW hW with ⟨hStopF, _, hRSF⟩
+                  by_cases hPr : st.writableProbe = true
+                  · simp only [hPr, Bool.not_true, Bool.false_and, Bool.false_eq_true, ↓reduceIte, hW, hPWNone, hRSF, hStopF]; dsimp only [ValidAsync]
+                    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, Or.inl rfl, ?_, ?_, ?_, ?_, ?_⟩
+                    · intro x hx; contradiction
+                    · intro x hx; injection hx with hx'; subst hx'; exact hpuNotIn
+                    · intro x hx; contradiction
+                    · intro x hx; contradiction
+                    · intro a b _ hb; contradiction
+                    · intro a b ha _; contradiction
+                    · intro a ha; contradiction
+                    · intro a b ha _; contradiction
+                    · intro a b ha _; contradiction
+                    · intro _; exact ⟨rfl, rfl⟩
+                    · intro _; exact ⟨rfl, rfl, rfl⟩
+                    · intro h; contradiction
+                    · intro h; contradiction
+                    · intro h; contradiction
+                  · have hPrF : st.writableProbe = false := Bool.eq_false_iff.mpr hPr
+                    simp only [hPrF, Bool.not_false, Option.isNone_none, Bool.true_and]
+                    cases hPass : st.usePassive <;> (simp only [Bool.false_eq_true, ↓reduceIte, hW, hPWNone, hRSF, hStopF, hPrF]; dsimp only [ValidAsync])
+                    · refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, Or.inl rfl, ?_, ?_, ?_, ?_, ?_⟩
+                      · intro x hx; contradiction
+                      · intro x hx; injection hx with hx'; subst hx'; exact hpuNotIn
+                      · intro x hx; contradiction
+                      · intro x hx; contradiction
+                      · intro a b _ hb; contradiction
+                      · intro a b ha _; contradiction
+                      · intro a ha; contradiction
+                      · intro a b ha _; contradiction
+                      · intro a b ha _; contradiction
+                      · intro h; contradiction
+                      · intro _; exact ⟨rfl, rfl, rfl⟩
+                      · intro h; contradiction
+                      · intro h; contradiction
+                      · intro h; contradiction
+                    · refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, Or.inl rfl, ?_, ?_, ?_, ?_, ?_⟩
+                      · intro x hx; injection hx with hx'; subst hx'; exact hpuNotIn
+                      · intro x hx; contradiction
+                      · intro x hx; contradiction
+                      · intro x hx; contradiction
+                      · intro a b ha _; contradiction
+                      · intro a b ha _; contradiction
+                      · intro a ha; contradiction
+                      · intro a b ha _; contradiction
+                      · intro a b ha _; contradiction
+                      · intro h; contradiction
+                      · intro h; contradiction
+                      · intro h; contradiction
+                      · intro h; contradiction
+                      · intro h; contradiction
+              | some wu =>
+                  have hpuEqWu : pu = wu := hPRIsoW pu wu hPR hW
+                  subst hpuEqWu
+                  have hProbeF : st.writableProbe = false := by
+                    by_cases hp : st.writableProbe = true
+                    · have ⟨hn, _⟩ := hProbe hp; rw [hW] at hn; contradiction
+                    · exact Bool.eq_false_iff.mpr hp
+                  simp only [Option.isNone_some, Bool.and_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true, Bool.and_true, Bool.not_not, hPWNone, hProbeF, hRAF]; dsimp only [ValidAsync]
+                  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, Or.inl rfl, ?_, ?_, ?_, ?_, ?_⟩
+                  · intro x hx; injection hx with hx'; subst hx'; exact hWQ pu hW
+                  · intro x hx; injection hx with hx'; subst hx'; exact hpuNotIn
+                  · intro x hx; contradiction
+                  · intro x hx; contradiction
+                  · intro a b ha hb; injection ha with ha'; injection hb with hb'; exact ha'.symm.trans hb'
+                  · intro a b ha _; contradiction
+                  · intro a ha; contradiction
+                  · intro a b ha _; contradiction
+                  · intro a b ha _; contradiction
+                  · intro h; contradiction
+                  · intro h; contradiction
+                  · intro hrs
+                    have ⟨_, hst⟩ := hResS hrs
+                    simp [hrs, hst]
+                  · intro h; contradiction
+                  · intro hst
+                    by_cases hrs : st.resumableOnStopping = true
+                    · simp [hrs]
+                    · have hrsf : st.resumableOnStopping = false := Bool.eq_false_iff.mpr hrs
+                      rcases hNoWedge (by simpa [hrsf] using hst) with hpw | hra | hrs'
+                      · rw [hPWNone, hW] at hpw; contradiction
+                      · rw [hRAF] at hra; contradiction
+                      · rw [hrsf] at hrs'; contradiction
+      | none =>
+          by_cases hRS : st.resumableOnStopping = true
+          · simp only [hRS, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+            have ⟨hWSome, hStopT⟩ := hResS hRS
+            rcases Option.isSome_iff_exists.mp hWSome with ⟨wu, hW⟩
+            have hProbeF : st.writableProbe = false := by
+              by_cases hp : st.writableProbe = true
+              · have ⟨hn, _⟩ := hProbe hp; rw [hW] at hn; contradiction
+              · exact Bool.eq_false_iff.mpr hp
+            by_cases hActRo : (st.roUid.isSome && (st.roUid == st.writableUid)) = true
+            · have hActRo' := hActRo; simp only [Bool.and_eq_true] at hActRo'; rcases hActRo' with ⟨hRoS, hRoEqW⟩
+              have hRoEq : st.roUid = st.writableUid := eq_of_beq hRoEqW
+              simp only [hActRo, ↓reduceIte, hPR, hProbeF]; dsimp only [ValidAsync]
+              refine ⟨hWQ, hRQ, hPWQ, ?_, hIso, hPWIso, hPWStrong, ?_, ?_, Or.inr rfl, ?_, ?_, ?_, ?_, ?_⟩
+              · intro x hx; contradiction
+              · intro a b ha _; contradiction
+              · intro a b ha _; contradiction
+              · intro h; contradiction
+              · rw [hW]; intro h; contradiction
+              · intro _; exact ⟨hRoS, hRoEq, hStopT⟩
+              · intro h; contradiction
+              · intro _; exact Or.inr (Or.inl rfl)
+            · have hActRoF : (st.roUid.isSome && (st.roUid == st.writableUid)) = false := Bool.eq_false_iff.mpr hActRo
+              simp only [hActRoF, Bool.false_eq_true, ↓reduceIte]
+              by_cases hPendW : (st.pendingFromWriter.isSome && (st.pendingFromWriter == st.writableUid)) = true
+              · have hPendW' := hPendW; simp only [Bool.and_eq_true] at hPendW'; rcases hPendW' with ⟨_, hPWEqB⟩
+                have hPWEq : st.pendingFromWriter = st.writableUid := eq_of_beq hPWEqB
+                simp only [hPendW, ↓reduceIte, hPR, hProbeF]; dsimp only [ValidAsync]
+                refine ⟨hWQ, hRQ, hPWQ, ?_, hIso, hPWIso, hPWStrong, ?_, ?_, Or.inr rfl, ?_, ?_, hResA, ?_, ?_⟩
+                · intro x hx; contradiction
+                · intro a b ha _; contradiction
+                · intro a b ha _; contradiction
+                · intro h; contradiction
+                · rw [hW]; intro h; contradiction
+                · intro h; contradiction
+                · intro _; exact Or.inl hPWEq
+              · have hPendWF : (st.pendingFromWriter.isSome && (st.pendingFromWriter == st.writableUid)) = false := Bool.eq_false_iff.mpr hPendW
+                have hRAF : st.resumableOnActiveRo = false := by
+                  by_cases hra : st.resumableOnActiveRo = true
+                  · have ⟨hRoS, hRoEq, _⟩ := hResA hra
+                    have hRoEqB : (st.roUid == st.writableUid) = true := beq_iff_eq.mpr hRoEq
+                    rw [hRoS, hRoEqB] at hActRoF; simp at hActRoF
+                  · exact Bool.eq_false_iff.mpr hra
+                have hPWNone : st.pendingFromWriter = none := by
+                  cases hpw : st.pendingFromWriter with
+                  | none => rfl
+                  | some pu =>
+                      have ⟨hw', _, _⟩ := hPWStrong pu hpw
+                      have hEq : st.pendingFromWriter = st.writableUid := by rw [hpw, hw']
+                      have hEqB : (st.pendingFromWriter == st.writableUid) = true := beq_iff_eq.mpr hEq
+                      rw [hpw] at hPendWF
+                      have hEqB' : (some pu == st.writableUid) = true := by rw [← hpw]; exact hEqB
+                      simp [hEqB'] at hPendWF
+                simp only [hPendWF, Bool.false_eq_true, ↓reduceIte, hPR, hPWNone, hRAF, hProbeF]; dsimp only [ValidAsync]
+                refine ⟨hWQ, hRQ, ?_, ?_, hIso, ?_, ?_, ?_, ?_, Or.inl rfl, ?_, ?_, ?_, ?_, ?_⟩
+                · intro x hx; contradiction
+                · intro x hx; contradiction
+                · intro a b ha _; contradiction
+                · intro a ha; contradiction
+                · intro a b ha _; contradiction
+                · intro a b ha _; contradiction
+                · intro h; contradiction
+                · rw [hW]; intro h; contradiction
+                · intro h; contradiction
+                · intro h; contradiction
+                · intro h; contradiction
+          · have hRSF : st.resumableOnStopping = false := Bool.eq_false_iff.mpr hRS
+            simp only [hRSF, Bool.not_false, ↓reduceIte]
+            exact ⟨hWQ, hRQ, hPWQ, hPRQ, hIso, hPWIso, hPWStrong, hPRIsoR, hPRIsoW, hOneP, hProbe, hNoW, hResA, hResS, hNoWedge⟩
+
+/-- REPAIR THEOREM 5 (Unbounded Async Trace-Induction Safety):
+    For BOTH `usePassive = true` and `usePassive = false` and across ANY arbitrarily long sequence
+    of asynchronous events (`quarantineKnown`, `quarantineUnknown`, `outboundSendProbe`,
+    `outboundGotUid`, `inboundConnect`, `completeStopReading`, `completeTakeOver`,
+    `writableTransientFail`, `roSupervisorFail`, `stoppingRoTerminated`), the repaired
+    `EndpointManager` preserves ALL 15 safety & liveness invariants (`ValidAsync`)! -/
+theorem repaired_full_async_manager_unbounded_safety (usePassive : Bool) (trace : List AsyncEvent) :
+    ValidAsync (trace.foldl stepAsync (initAsync usePassive)) := by
+  have hGen : ∀ (evs : List AsyncEvent) (s : AsyncState), ValidAsync s → ValidAsync (evs.foldl stepAsync s) := by
+    intro evs
+    induction evs with
+    | nil => intro s hs; exact hs
+    | cons e es ih =>
+        intro s hs
+        exact ih (stepAsync s e) (stepAsync_preserves_valid s e hs)
+  exact hGen trace (initAsync usePassive) (initAsync_valid usePassive)
+
+end AsyncHandoffAndGotUidIsolationModel
 end PekkoIssue4494Verification
 
 #print axioms PekkoIssue4494Verification.RegistryLateTerminatedModel.repaired_late_terminated_preserves_replacement_writable
 #print axioms PekkoIssue4494Verification.RegistryLateTerminatedModel.repaired_late_terminated_preserves_replacement_ro
 #print axioms PekkoIssue4494Verification.ManagerTakeOverModel.repaired_manager_preserves_all_safety_invariants
 #print axioms PekkoIssue4494Verification.EndpointWriterHandoffModel.handoff_timeout_completes_takeover_and_flushes
+
+#print axioms PekkoIssue4494Verification.MultiUidRegistryAndProbeRestoreModel.single_slot_refuseUid_overwrites_active_quarantine
+#print axioms PekkoIssue4494Verification.MultiUidRegistryAndProbeRestoreModel.buggy_keepQuarantinedOr_on_ro_failure_orphans_live_probe
+#print axioms PekkoIssue4494Verification.MultiUidRegistryAndProbeRestoreModel.repaired_multi_uid_retains_quarantine_across_fencing_and_prune
+#print axioms PekkoIssue4494Verification.MultiUidRegistryAndProbeRestoreModel.repaired_fencing_never_arms_probe_restore
+#print axioms PekkoIssue4494Verification.MultiUidRegistryAndProbeRestoreModel.repaired_registry_trace_preserves_bijection
+#print axioms PekkoIssue4494Verification.AsyncHandoffAndGotUidIsolationModel.buggy_gotUid_creates_dual_incarnation_split_brain
+#print axioms PekkoIssue4494Verification.AsyncHandoffAndGotUidIsolationModel.buggy_ro_supervisor_failure_pending_handoff_revives_stale_uid
+#print axioms PekkoIssue4494Verification.AsyncHandoffAndGotUidIsolationModel.buggy_resumeReadingIfNeeded_drops_resumable_token_wedge
+#print axioms PekkoIssue4494Verification.AsyncHandoffAndGotUidIsolationModel.repaired_full_async_manager_unbounded_safety

@@ -1,243 +1,1002 @@
 ---- MODULE Issue4494_TakeOverQuarantineAndFencing_Fixed ----
 EXTENDS Integers
 
-\* Models repaired EndpointManager + EndpointRegistry (#4494 / PR #4495):
-\* 1. Quarantine(Some(u)) eagerly unregisters matching endpoints; Quarantine(None) gates
-\*    without sending a false Disassociate(Quarantined) signal on pendingReadHandoffs.
-\* 2. handleInboundAssociation checks isQuarantined FIRST; acceptPendingReader and
-\*    completePendingReaderTakeOver re-check isQuarantined.
-\* 3. Same-UID TakeOver (roUid = u) keeps the existing read-only EndpointWriter alive
-\*    (emitting NO unbalanced extra AssociatedEvent) and stops/fences any mismatched
-\*    writable endpoint via registerWritableEndpointRefuseUid.
-\* 4. Cross-UID inbound (roUid /= u) tears down stale roUid (emitting DisassociatedEvent),
-\*    fences stale UIDs via registerWritableEndpointRefuseUid without clobbering policy,
-\*    and spawns a fresh endpoint (emitting matching AssociatedEvent).
-\* 5. EndpointRegistry.unregisterEndpoint checks the exact ActorRef ID before removing
-\*    addressToWritable / addressToReadonly so a late Terminated(oldActor) never evicts
-\*    a newly registered replacement endpoint.
+\* High-fidelity formal specification of repaired EndpointManager + EndpointRegistry
+\* in Apache Pekko Classic Remoting (#4494 / PR #4495) across 3 incarnation UIDs {1, 2, 3}
+\* and both UsePassiveConnections \in {TRUE, FALSE}.
+\*
+\* Written with functional primed-variable RHS expressions so Apalache encodes each
+\* protocol transition as a single symbolic transition (enabling fast 10-step BMC and
+\* 1-step unbounded SMT inductive invariance verification `--init=IndInvInit --inv=IndInv --length=1`).
 
 VARIABLES
+  \* @type: Bool;
+  usePassive,
   \* @type: Set(Int);
   refusedUids,
+  \* @type: Set(Int);
+  explicitQuarantinedUids,
+  \* @type: Set(Int);
+  everExplicitQuarantinedUids,
+  \* @type: Set(Int);
+  emittedQuarantinedEvents,
+  \* @type: Bool;
+  duplicateQuarantineEvent,
+  \* @type: Bool;
+  falseQuarantineSignal,
   \* @type: Int;
-  writableUid,
+  quarantinedUidToRestoreVar,
+  \* 0 = None, 1 = Pass(w, None), 2 = Pass(w, Some(policyUid)), 3 = Gated, 4 = Quarantined(policyUid)
+  \* @type: Int;
+  policyTag,
+  \* @type: Int;
+  policyUid,
   \* @type: Int;
   writableActorId,
+  \* @type: Bool;
+  writableIsInbound,
+  \* @type: Bool;
+  writerReadingStopped,
+  \* Actor ID currently recorded in EndpointRegistry.writableToAddress (0 if none)
   \* @type: Int;
-  staleStoppingWritableId,
+  registeredWritableId,
   \* @type: Int;
   roUid,
   \* @type: Int;
   roActorId,
+  \* Actor ID currently recorded in EndpointRegistry.readonlyToAddress (0 if none)
+  \* @type: Int;
+  registeredRoId,
+  \* @type: Int;
+  roDispatchedOwner,
+  \* readOnlyReaderResumptions: resumableHolderId -> ResumableReader(resumableWriterId, addr, resumableUid)
+  \* @type: Int;
+  resumableHolderId,
+  \* @type: Int;
+  resumableWriterId,
+  \* @type: Int;
+  resumableUid,
+  \* @type: Bool;
+  resumableDispatched,
+  \* At most one pendingReadHandoffs entry for this address: pendingFromActorId -> pendingHandleUid
+  \* @type: Int;
+  pendingFromActorId,
+  \* @type: Int;
+  pendingHandleUid,
+  \* @type: Bool;
+  pendingDispatchedInherited,
+  \* Stashed inbound handle waiting on unconfirmed writer
+  \* @type: Int;
+  stashedUid,
+  \* @type: Int;
+  stashedForWriterId,
+  \* Async stopping actors not yet having delivered Terminated / postStop
+  \* @type: Int;
+  staleStoppingWritableId,
+  \* @type: Bool;
+  staleStoppingWritableInbound,
   \* @type: Int;
   staleStoppingRoId,
   \* @type: Int;
-  roDispatchedOwner,
-  \* @type: Int;
-  pendingHandoffUid,
-  \* @type: Int;
-  pendingDispatchedOwner,
-  \* @type: Int;
-  nextActorId,
-  \* @type: Int;
   netInboundAssociatedEvents,
-  \* @type: Bool;
-  falseQuarantineSignal
+  \* @type: Int;
+  nextActorId
 
-UIDS == {1, 2}
+UIDS == {1, 2, 3}
+UID_OR_ZERO == {0, 1, 2, 3}
+POLICY_TAGS == {0, 1, 2, 3, 4}
+BOUNDED_ACTORS == 0..8
 
 Init ==
+  /\ usePassive \in {TRUE, FALSE}
   /\ refusedUids = {}
-  /\ writableUid = 1
-  /\ writableActorId = 1
-  /\ staleStoppingWritableId = 0
-  /\ roUid = 1
-  /\ roActorId = 2
-  /\ staleStoppingRoId = 0
-  /\ roDispatchedOwner = 1
-  /\ pendingHandoffUid = 0
-  /\ pendingDispatchedOwner = 0
-  /\ nextActorId = 3
-  /\ netInboundAssociatedEvents = 1
+  /\ explicitQuarantinedUids = {}
+  /\ everExplicitQuarantinedUids = {}
+  /\ emittedQuarantinedEvents = {}
+  /\ duplicateQuarantineEvent = FALSE
   /\ falseQuarantineSignal = FALSE
+  /\ quarantinedUidToRestoreVar = 0
+  /\ policyTag = 0
+  /\ policyUid = 0
+  /\ writableActorId = 0
+  /\ writableIsInbound = FALSE
+  /\ writerReadingStopped = FALSE
+  /\ registeredWritableId = 0
+  /\ roUid = 0
+  /\ roActorId = 0
+  /\ registeredRoId = 0
+  /\ roDispatchedOwner = 0
+  /\ resumableHolderId = 0
+  /\ resumableWriterId = 0
+  /\ resumableUid = 0
+  /\ resumableDispatched = FALSE
+  /\ pendingFromActorId = 0
+  /\ pendingHandleUid = 0
+  /\ pendingDispatchedInherited = FALSE
+  /\ stashedUid = 0
+  /\ stashedForWriterId = 0
+  /\ staleStoppingWritableId = 0
+  /\ staleStoppingWritableInbound = FALSE
+  /\ staleStoppingRoId = 0
+  /\ netInboundAssociatedEvents = 0
+  /\ nextActorId = 1
 
+HasConfirmedOtherIncarnation(u) ==
+  \/ (policyTag = 2 /\ policyUid /= u)
+  \/ (roUid /= 0 /\ roUid /= u)
+
+LiveInboundCount ==
+  (IF policyTag \in {1, 2} /\ writableIsInbound THEN 1 ELSE 0)
+  + (IF roActorId /= 0 THEN 1 ELSE 0)
+  + (IF staleStoppingWritableId /= 0 /\ staleStoppingWritableInbound THEN 1 ELSE 0)
+  + (IF staleStoppingRoId /= 0 THEN 1 ELSE 0)
+
+\* 1. Quarantine(address, Some(u))
 QuarantineKnownUid(u) ==
   /\ u \in UIDS
-  /\ refusedUids' = refusedUids \cup {u}
-  /\ IF writableUid = u
-     THEN /\ staleStoppingWritableId' = writableActorId
-          /\ writableUid' = 0
-          /\ writableActorId' = 0
-     ELSE /\ UNCHANGED <<writableUid, writableActorId, staleStoppingWritableId>>
-  /\ IF roUid = u
-     THEN /\ staleStoppingRoId' = roActorId
-          /\ roUid' = 0
-          /\ roActorId' = 0
-          /\ roDispatchedOwner' = 0
-          /\ netInboundAssociatedEvents' = netInboundAssociatedEvents - 1
-     ELSE /\ UNCHANGED <<roUid, roActorId, staleStoppingRoId, roDispatchedOwner, netInboundAssociatedEvents>>
-  /\ IF pendingHandoffUid = u \/ roUid = u
-     THEN /\ pendingHandoffUid' = 0
-          /\ pendingDispatchedOwner' = 0
-     ELSE /\ UNCHANGED <<pendingHandoffUid, pendingDispatchedOwner>>
-  /\ UNCHANGED <<nextActorId, falseQuarantineSignal>>
+  /\ (policyTag = 2 /\ policyUid = u => staleStoppingWritableId = 0)
+  /\ (roUid = u => staleStoppingRoId = 0)
+  /\ LET alreadyExplicit == u \in explicitQuarantinedUids IN
+     LET stopMatchingW == (policyTag = 2 /\ policyUid = u) IN
+     LET alreadyQuarU == (policyTag = 4 /\ policyUid = u) IN
+     LET hasOtherRo == (roUid /= 0 /\ roUid /= u) IN
+     LET keepPassOrRo == (policyTag \in {1, 2}) \/ hasOtherRo IN
+     LET stopRo == (roUid = u) IN
+     LET dropPending ==
+           pendingFromActorId /= 0
+             /\ (pendingHandleUid = u
+                 \/ (stopRo /\ pendingFromActorId = roActorId)
+                 \/ (stopMatchingW /\ pendingFromActorId = writableActorId)) IN
+     LET dropResumable ==
+           resumableHolderId /= 0
+             /\ (resumableUid = u
+                 \/ (stopRo /\ resumableHolderId = roActorId)
+                 \/ (stopMatchingW /\ resumableWriterId = writableActorId)
+                 \/ (pendingHandleUid = u /\ resumableHolderId = pendingFromActorId)) IN
+     /\ refusedUids' = refusedUids \cup {u}
+     /\ explicitQuarantinedUids' = explicitQuarantinedUids \cup {u}
+     /\ everExplicitQuarantinedUids' = everExplicitQuarantinedUids \cup {u}
+     /\ emittedQuarantinedEvents' =
+          IF alreadyExplicit THEN emittedQuarantinedEvents ELSE emittedQuarantinedEvents \cup {u}
+     /\ staleStoppingWritableId' = IF stopMatchingW THEN writableActorId ELSE staleStoppingWritableId
+     /\ staleStoppingWritableInbound' = IF stopMatchingW THEN writableIsInbound ELSE staleStoppingWritableInbound
+     /\ registeredWritableId' = IF stopMatchingW THEN 0 ELSE registeredWritableId
+     /\ writableActorId' = IF stopMatchingW THEN 0 ELSE writableActorId
+     /\ writableIsInbound' = IF stopMatchingW THEN FALSE ELSE writableIsInbound
+     /\ writerReadingStopped' = IF stopMatchingW THEN FALSE ELSE writerReadingStopped
+     /\ policyTag' =
+          IF stopMatchingW THEN (IF hasOtherRo THEN 0 ELSE 4)
+          ELSE IF alreadyQuarU \/ keepPassOrRo THEN policyTag
+          ELSE 4
+     /\ policyUid' =
+          IF stopMatchingW THEN (IF hasOtherRo THEN 0 ELSE u)
+          ELSE IF alreadyQuarU \/ keepPassOrRo THEN policyUid
+          ELSE u
+     /\ quarantinedUidToRestoreVar' =
+          IF stopMatchingW THEN (IF hasOtherRo THEN quarantinedUidToRestoreVar ELSE u)
+          ELSE IF alreadyQuarU THEN quarantinedUidToRestoreVar
+          ELSE IF keepPassOrRo THEN (IF HasConfirmedOtherIncarnation(u) THEN quarantinedUidToRestoreVar ELSE u)
+          ELSE u
+     /\ staleStoppingRoId' = IF stopRo THEN roActorId ELSE staleStoppingRoId
+     /\ registeredRoId' = IF stopRo THEN 0 ELSE registeredRoId
+     /\ roUid' = IF stopRo THEN 0 ELSE roUid
+     /\ roActorId' = IF stopRo THEN 0 ELSE roActorId
+     /\ roDispatchedOwner' = IF stopRo THEN 0 ELSE roDispatchedOwner
+     /\ resumableHolderId' = IF dropResumable THEN 0 ELSE resumableHolderId
+     /\ resumableWriterId' = IF dropResumable THEN 0 ELSE resumableWriterId
+     /\ resumableUid' = IF dropResumable THEN 0 ELSE resumableUid
+     /\ resumableDispatched' = IF dropResumable THEN FALSE ELSE resumableDispatched
+     /\ pendingFromActorId' = IF dropPending THEN 0 ELSE pendingFromActorId
+     /\ pendingHandleUid' = IF dropPending THEN 0 ELSE pendingHandleUid
+     /\ pendingDispatchedInherited' = IF dropPending THEN FALSE ELSE pendingDispatchedInherited
+     /\ stashedUid' = IF stashedUid = u THEN 0 ELSE stashedUid
+     /\ stashedForWriterId' = IF stashedUid = u THEN 0 ELSE stashedForWriterId
+     /\ UNCHANGED <<usePassive, duplicateQuarantineEvent, falseQuarantineSignal,
+                    netInboundAssociatedEvents, nextActorId>>
 
-\* Quarantine(address, None): unknown UID -> gates only, MUST NOT send Disassociate(Quarantined)!
+\* 2. Quarantine(address, None)
 QuarantineUnknownUid ==
-  /\ staleStoppingWritableId' = IF writableActorId /= 0 THEN writableActorId ELSE staleStoppingWritableId
-  /\ writableUid' = 0
-  /\ writableActorId' = 0
-  /\ IF roUid /= 0
-     THEN /\ staleStoppingRoId' = roActorId
-          /\ roUid' = 0
-          /\ roActorId' = 0
-          /\ roDispatchedOwner' = 0
-          /\ netInboundAssociatedEvents' = netInboundAssociatedEvents - 1
-     ELSE /\ UNCHANGED <<roUid, roActorId, staleStoppingRoId, roDispatchedOwner, netInboundAssociatedEvents>>
-  /\ pendingHandoffUid' = 0
-  /\ pendingDispatchedOwner' = 0
-  \* Disassociates pending handle with Unknown reason, never AssociationHandle.Quarantined:
-  /\ falseQuarantineSignal' = FALSE
-  /\ UNCHANGED <<refusedUids, nextActorId>>
+  /\ (policyTag \in {1, 2} => staleStoppingWritableId = 0)
+  /\ (roActorId /= 0 => staleStoppingRoId = 0)
+  /\ LET hasPass == (policyTag \in {1, 2}) IN
+     /\ staleStoppingWritableId' = IF hasPass THEN writableActorId ELSE staleStoppingWritableId
+     /\ staleStoppingWritableInbound' = IF hasPass THEN writableIsInbound ELSE staleStoppingWritableInbound
+     /\ registeredWritableId' = IF hasPass THEN 0 ELSE registeredWritableId
+     /\ policyTag' = IF hasPass THEN 3 ELSE policyTag
+     /\ policyUid' = IF hasPass THEN 0 ELSE policyUid
+     /\ writableActorId' = 0
+     /\ writableIsInbound' = FALSE
+     /\ writerReadingStopped' = FALSE
+     /\ staleStoppingRoId' = IF roActorId /= 0 THEN roActorId ELSE staleStoppingRoId
+     /\ registeredRoId' = 0
+     /\ roUid' = 0
+     /\ roActorId' = 0
+     /\ roDispatchedOwner' = 0
+     /\ resumableHolderId' = 0
+     /\ resumableWriterId' = 0
+     /\ resumableUid' = 0
+     /\ resumableDispatched' = FALSE
+     /\ pendingFromActorId' = 0
+     /\ pendingHandleUid' = 0
+     /\ pendingDispatchedInherited' = FALSE
+     /\ stashedUid' = 0
+     /\ stashedForWriterId' = 0
+     /\ falseQuarantineSignal' = FALSE
+     /\ UNCHANGED <<usePassive, refusedUids, explicitQuarantinedUids, everExplicitQuarantinedUids,
+                    emittedQuarantinedEvents, duplicateQuarantineEvent, quarantinedUidToRestoreVar,
+                    netInboundAssociatedEvents, nextActorId>>
 
+\* 3. Outbound Send creates Pass(probe, None)
+OutboundSendCreateProbe ==
+  /\ nextActorId <= 10
+  /\ policyTag \in {0, 3, 4}
+  /\ policyTag' = 1
+  /\ policyUid' = 0
+  /\ writableActorId' = nextActorId
+  /\ writableIsInbound' = FALSE
+  /\ writerReadingStopped' = FALSE
+  /\ registeredWritableId' = nextActorId
+  /\ nextActorId' = nextActorId + 1
+  /\ UNCHANGED <<usePassive, refusedUids, explicitQuarantinedUids, everExplicitQuarantinedUids,
+                 emittedQuarantinedEvents, duplicateQuarantineEvent, falseQuarantineSignal,
+                 quarantinedUidToRestoreVar, roUid, roActorId, registeredRoId,
+                 roDispatchedOwner, resumableHolderId, resumableWriterId, resumableUid,
+                 resumableDispatched, pendingFromActorId, pendingHandleUid,
+                 pendingDispatchedInherited, stashedUid, stashedForWriterId,
+                 staleStoppingWritableId, staleStoppingWritableInbound, staleStoppingRoId,
+                 netInboundAssociatedEvents>>
+
+\* 4. GotUid(u) on active writableActorId (initial handshake OR reconnect after gated)
+OutboundGotUid(u) ==
+  /\ u \in UIDS
+  /\ policyTag \in {1, 2}
+  /\ stashedForWriterId = 0
+  /\ (u \in refusedUids => staleStoppingWritableId = 0)
+  /\ (roUid /= 0 => staleStoppingRoId = 0)
+  /\ LET isRefused == (u \in refusedUids) IN
+     LET restoreQuar == isRefused /\ (u \in explicitQuarantinedUids) /\ ~(roUid /= 0 /\ roUid /= u) IN
+     LET stopRo == (isRefused /\ roUid = u) \/ (~isRefused /\ roUid /= 0 /\ roUid /= u) IN
+     LET fenceOldW == IF ~isRefused /\ policyTag = 2 /\ policyUid /= u THEN {policyUid} ELSE {} IN
+     LET fenceOldRo == IF ~isRefused /\ roUid /= 0 /\ roUid /= u THEN {roUid} ELSE {} IN
+     LET fenceOldP == IF ~isRefused /\ pendingHandleUid /= 0 /\ pendingHandleUid /= u THEN {pendingHandleUid} ELSE {} IN
+     LET dropRes ==
+           resumableHolderId /= 0
+             /\ IF isRefused THEN (resumableUid = u \/ resumableWriterId = writableActorId)
+                ELSE (resumableWriterId = writableActorId \/ resumableUid /= u) IN
+     LET dropPend ==
+           pendingFromActorId /= 0
+             /\ IF isRefused THEN (pendingFromActorId = writableActorId \/ pendingHandleUid = u)
+                ELSE (pendingFromActorId = writableActorId \/ pendingHandleUid /= u) IN
+     /\ refusedUids' = refusedUids \cup fenceOldW \cup fenceOldRo \cup fenceOldP
+     /\ staleStoppingWritableId' = IF isRefused THEN writableActorId ELSE staleStoppingWritableId
+     /\ staleStoppingWritableInbound' = IF isRefused THEN writableIsInbound ELSE staleStoppingWritableInbound
+     /\ registeredWritableId' = IF isRefused THEN 0 ELSE registeredWritableId
+     /\ policyTag' = IF isRefused THEN (IF restoreQuar THEN 4 ELSE 3) ELSE 2
+     /\ policyUid' = IF isRefused THEN (IF restoreQuar THEN u ELSE 0) ELSE u
+     /\ quarantinedUidToRestoreVar' =
+          IF isRefused THEN (IF restoreQuar THEN u ELSE quarantinedUidToRestoreVar) ELSE 0
+     /\ writableActorId' = IF isRefused THEN 0 ELSE writableActorId
+     /\ writableIsInbound' = IF isRefused THEN FALSE ELSE writableIsInbound
+     /\ writerReadingStopped' = FALSE
+     /\ staleStoppingRoId' = IF stopRo THEN roActorId ELSE staleStoppingRoId
+     /\ registeredRoId' = IF stopRo THEN 0 ELSE registeredRoId
+     /\ roUid' = IF stopRo THEN 0 ELSE roUid
+     /\ roActorId' = IF stopRo THEN 0 ELSE roActorId
+     /\ roDispatchedOwner' = IF stopRo THEN 0 ELSE roDispatchedOwner
+     /\ resumableHolderId' = IF dropRes THEN 0 ELSE resumableHolderId
+     /\ resumableWriterId' = IF dropRes THEN 0 ELSE resumableWriterId
+     /\ resumableUid' = IF dropRes THEN 0 ELSE resumableUid
+     /\ resumableDispatched' = IF dropRes THEN FALSE ELSE resumableDispatched
+     /\ pendingFromActorId' = IF dropPend THEN 0 ELSE pendingFromActorId
+     /\ pendingHandleUid' = IF dropPend THEN 0 ELSE pendingHandleUid
+     /\ pendingDispatchedInherited' = IF dropPend THEN FALSE ELSE pendingDispatchedInherited
+     /\ UNCHANGED <<usePassive, explicitQuarantinedUids, everExplicitQuarantinedUids,
+                    emittedQuarantinedEvents, duplicateQuarantineEvent, falseQuarantineSignal,
+                    stashedUid, stashedForWriterId, netInboundAssociatedEvents, nextActorId>>
+
+\* Common functional inbound acceptance for UID u with idle flag writerIsIdle
+InboundStep(u, writerIsIdle, clearStash) ==
+  LET rejected == (u \in refusedUids) IN
+  LET sameRo == (~rejected /\ roUid /= 0 /\ roUid = u) IN
+  LET crossRo == (~rejected /\ ~sameRo /\ roUid /= 0) IN
+  LET doStash == (~rejected /\ ~sameRo /\ policyTag = 1 /\ ~writerIsIdle) IN
+  LET doStopRead == (~rejected /\ ~sameRo /\ ~doStash /\ policyTag = 2 /\ policyUid = u) IN
+  LET doSpawn == (~rejected /\ ~sameRo /\ ~doStash /\ ~doStopRead) IN
+  LET fenceStaleP == IF ~rejected /\ pendingHandleUid /= 0 /\ pendingHandleUid /= u THEN {pendingHandleUid} ELSE {} IN
+  LET fenceStaleRo == IF crossRo THEN {roUid} ELSE {} IN
+  LET stopStaleW == (~rejected /\ policyTag = 2 /\ policyUid /= u) IN
+  LET fenceStaleW == IF stopStaleW THEN {policyUid} ELSE {} IN
+  LET hasPassAfterFence == (policyTag = 1) IN
+  LET spawnWriting == (doSpawn /\ usePassive /\ ~hasPassAfterFence) IN
+  LET spawnReadOnly == (doSpawn /\ ~spawnWriting) IN
+  LET inheritedDisp ==
+        (resumableHolderId /= 0 /\ resumableWriterId = writableActorId
+         /\ resumableUid = u /\ resumableDispatched) IN
+  /\ refusedUids' = refusedUids \cup fenceStaleP \cup fenceStaleRo \cup fenceStaleW
+  /\ staleStoppingWritableId' = IF stopStaleW THEN writableActorId ELSE staleStoppingWritableId
+  /\ staleStoppingWritableInbound' = IF stopStaleW THEN writableIsInbound ELSE staleStoppingWritableInbound
+  /\ staleStoppingRoId' = IF crossRo THEN roActorId ELSE staleStoppingRoId
+  /\ quarantinedUidToRestoreVar' = IF doSpawn THEN 0 ELSE quarantinedUidToRestoreVar
+  /\ policyTag' =
+       IF spawnWriting THEN 2
+       ELSE IF stopStaleW THEN 0
+       ELSE IF spawnReadOnly /\ ~hasPassAfterFence THEN 0
+       ELSE policyTag
+  /\ policyUid' =
+       IF spawnWriting THEN u
+       ELSE IF stopStaleW \/ (spawnReadOnly /\ ~hasPassAfterFence) THEN 0
+       ELSE policyUid
+  /\ writableActorId' =
+       IF spawnWriting THEN nextActorId
+       ELSE IF stopStaleW \/ (spawnReadOnly /\ ~hasPassAfterFence) THEN 0
+       ELSE writableActorId
+  /\ registeredWritableId' =
+       IF spawnWriting THEN nextActorId
+       ELSE IF stopStaleW \/ (spawnReadOnly /\ ~hasPassAfterFence) THEN 0
+       ELSE registeredWritableId
+  /\ writableIsInbound' =
+       IF spawnWriting THEN TRUE
+       ELSE IF stopStaleW \/ (spawnReadOnly /\ ~hasPassAfterFence) THEN FALSE
+       ELSE writableIsInbound
+  /\ writerReadingStopped' =
+       IF doStopRead THEN TRUE
+       ELSE IF spawnWriting \/ stopStaleW \/ (spawnReadOnly /\ ~hasPassAfterFence) THEN FALSE
+       ELSE writerReadingStopped
+  /\ roUid' =
+       IF spawnReadOnly THEN u
+       ELSE IF crossRo \/ doStash \/ doStopRead \/ spawnWriting THEN 0
+       ELSE roUid
+  /\ roActorId' =
+       IF spawnReadOnly THEN nextActorId
+       ELSE IF crossRo \/ doStash \/ doStopRead \/ spawnWriting THEN 0
+       ELSE roActorId
+  /\ registeredRoId' =
+       IF spawnReadOnly THEN nextActorId
+       ELSE IF crossRo \/ doStash \/ doStopRead \/ spawnWriting THEN 0
+       ELSE registeredRoId
+  /\ roDispatchedOwner' =
+       IF spawnReadOnly \/ crossRo \/ doStash \/ doStopRead \/ spawnWriting THEN 0
+       ELSE roDispatchedOwner
+  /\ resumableHolderId' =
+       IF sameRo THEN (IF stopStaleW /\ resumableWriterId = writableActorId THEN 0 ELSE resumableHolderId)
+       ELSE IF rejected THEN resumableHolderId
+       ELSE 0
+  /\ resumableWriterId' =
+       IF sameRo THEN (IF stopStaleW /\ resumableWriterId = writableActorId THEN 0 ELSE resumableWriterId)
+       ELSE IF rejected THEN resumableWriterId
+       ELSE 0
+  /\ resumableUid' =
+       IF sameRo THEN (IF stopStaleW /\ resumableWriterId = writableActorId THEN 0 ELSE resumableUid)
+       ELSE IF rejected THEN resumableUid
+       ELSE 0
+  /\ resumableDispatched' =
+       IF sameRo THEN (IF stopStaleW /\ resumableWriterId = writableActorId THEN FALSE ELSE resumableDispatched)
+       ELSE IF rejected THEN resumableDispatched
+       ELSE FALSE
+  /\ pendingFromActorId' =
+       IF sameRo THEN roActorId
+       ELSE IF doStopRead THEN writableActorId
+       ELSE IF rejected THEN pendingFromActorId
+       ELSE 0
+  /\ pendingHandleUid' =
+       IF sameRo \/ doStopRead THEN u
+       ELSE IF rejected THEN pendingHandleUid
+       ELSE 0
+  /\ pendingDispatchedInherited' =
+       IF sameRo THEN (roDispatchedOwner = u)
+       ELSE IF doStopRead THEN inheritedDisp
+       ELSE IF rejected THEN pendingDispatchedInherited
+       ELSE FALSE
+  /\ stashedUid' =
+       IF doStash THEN u
+       ELSE IF clearStash THEN 0
+       ELSE stashedUid
+  /\ stashedForWriterId' =
+       IF doStash THEN writableActorId
+       ELSE IF clearStash THEN 0
+       ELSE stashedForWriterId
+  /\ netInboundAssociatedEvents' =
+       IF doSpawn THEN netInboundAssociatedEvents + 1 ELSE netInboundAssociatedEvents
+  /\ nextActorId' =
+       IF doSpawn THEN nextActorId + 1 ELSE nextActorId
+  /\ UNCHANGED <<usePassive, explicitQuarantinedUids, everExplicitQuarantinedUids,
+                 emittedQuarantinedEvents, duplicateQuarantineEvent, falseQuarantineSignal>>
+
+\* 4b. Unstash stashed inbound handle on Idle (writerIsIdle = TRUE) or post-GotUid/Terminated (FALSE)
+UnstashInbound(writerIsIdle) ==
+  /\ writerIsIdle \in {FALSE, TRUE}
+  /\ stashedUid /= 0
+  /\ (writerIsIdle => (policyTag = 1 /\ writableActorId = stashedForWriterId))
+  /\ (~writerIsIdle => (policyTag /= 1 \/ writableActorId /= stashedForWriterId))
+  /\ (policyTag = 2 /\ policyUid /= stashedUid => staleStoppingWritableId = 0)
+  /\ (roUid /= 0 /\ roUid /= stashedUid => staleStoppingRoId = 0)
+  /\ nextActorId <= 10
+  /\ InboundStep(stashedUid, writerIsIdle, TRUE)
+
+\* 5. External InboundAssociation(handle with UID u)
 InboundConnect(u) ==
   /\ u \in UIDS
-  /\ nextActorId < 8
-  /\ IF u \in refusedUids
-     THEN UNCHANGED <<refusedUids, writableUid, writableActorId, staleStoppingWritableId,
-                      roUid, roActorId, staleStoppingRoId, roDispatchedOwner,
-                      pendingHandoffUid, pendingDispatchedOwner, nextActorId,
-                      netInboundAssociatedEvents, falseQuarantineSignal>>
-     ELSE IF roUid /= 0 /\ roUid = u
-          THEN \* Same-UID TakeOver: actor stays alive, no extra AssociatedEvent yet or on completion;
-               \* if writableUid /= u, fence stale writable endpoint via registerWritableEndpointRefuseUid.
-               /\ pendingHandoffUid' = u
-               /\ pendingDispatchedOwner' = roDispatchedOwner
-               /\ IF writableUid /= 0 /\ writableUid /= u
-                  THEN /\ refusedUids' = refusedUids \cup {writableUid}
-                       /\ staleStoppingWritableId' = writableActorId
-                       /\ writableUid' = 0
-                       /\ writableActorId' = 0
-                  ELSE /\ UNCHANGED <<refusedUids, writableUid, writableActorId, staleStoppingWritableId>>
-               /\ UNCHANGED <<roUid, roActorId, staleStoppingRoId, roDispatchedOwner,
-                              nextActorId, netInboundAssociatedEvents, falseQuarantineSignal>>
-          ELSE \* Either roUid = 0 OR cross-UID (roUid /= u):
-               LET r1 == IF roUid /= 0 THEN refusedUids \cup {roUid} ELSE refusedUids IN
-               LET evAfterStop == IF roUid /= 0 THEN netInboundAssociatedEvents - 1 ELSE netInboundAssociatedEvents IN
-               /\ staleStoppingRoId' = IF roUid /= 0 THEN roActorId ELSE staleStoppingRoId
-               /\ IF writableUid /= 0 /\ writableUid /= u
-                  THEN /\ refusedUids' = r1 \cup {writableUid}
-                       /\ staleStoppingWritableId' = writableActorId
-                       /\ writableUid' = u
-                       /\ writableActorId' = nextActorId
-                       /\ nextActorId' = nextActorId + 1
-                       /\ roUid' = 0
-                       /\ roActorId' = 0
-                       /\ roDispatchedOwner' = 0
-                       /\ netInboundAssociatedEvents' = evAfterStop
-                  ELSE IF writableUid = u
-                       THEN \* Passive read handoff to new read-only endpoint for u:
-                            /\ refusedUids' = r1
-                            /\ UNCHANGED <<writableUid, writableActorId, staleStoppingWritableId>>
-                            /\ roUid' = u
-                            /\ roActorId' = nextActorId
-                            /\ nextActorId' = nextActorId + 1
-                            /\ roDispatchedOwner' = u
-                            /\ netInboundAssociatedEvents' = evAfterStop + 1
-                       ELSE \* No writable endpoint -> passive writable endpoint created for u:
-                            /\ refusedUids' = r1
-                            /\ UNCHANGED <<staleStoppingWritableId>>
-                            /\ writableUid' = u
-                            /\ writableActorId' = nextActorId
-                            /\ nextActorId' = nextActorId + 1
-                            /\ roUid' = 0
-                            /\ roActorId' = 0
-                            /\ roDispatchedOwner' = 0
-                            /\ netInboundAssociatedEvents' = evAfterStop
-               /\ pendingHandoffUid' = 0
-               /\ pendingDispatchedOwner' = 0
-               /\ UNCHANGED <<falseQuarantineSignal>>
+  /\ (policyTag = 1 /\ ~(u \in refusedUids) /\ ~(roUid /= 0 /\ roUid = u) => stashedUid = 0)
+  /\ (policyTag = 2 /\ policyUid /= u => staleStoppingWritableId = 0)
+  /\ (roUid /= 0 /\ roUid /= u => staleStoppingRoId = 0)
+  /\ nextActorId <= 10
+  /\ InboundStep(u, FALSE, FALSE)
 
+\* 6. StoppedReading(writerId)
+CompletePassiveStopReading ==
+  /\ pendingFromActorId /= 0
+  /\ (pendingFromActorId = writableActorId \/ pendingFromActorId = staleStoppingWritableId)
+  /\ (roActorId /= 0 => staleStoppingRoId = 0)
+  /\ (pendingHandleUid \in refusedUids /\ policyTag = 2 /\ writableActorId = pendingFromActorId /\ policyUid \in refusedUids => staleStoppingWritableId = 0)
+  /\ nextActorId <= 10
+  /\ LET writerId == pendingFromActorId IN
+     LET isQuar == (pendingHandleUid \in refusedUids) IN
+     LET hasLivePass == (policyTag \in {1, 2}) IN
+     LET stopQuarWriter == (isQuar /\ policyTag = 2 /\ writableActorId = writerId /\ (policyUid \in refusedUids)) IN
+     LET resumeActiveWriter == (isQuar /\ hasLivePass /\ writableActorId = writerId /\ ~stopQuarWriter) IN
+     LET promotePassiveW == (~isQuar /\ ~hasLivePass /\ usePassive) IN
+     LET spawnRoNoPass == (~isQuar /\ ~hasLivePass /\ ~usePassive) IN
+     LET spawnRoWithPass == (~isQuar /\ hasLivePass) IN
+     LET bindResumable == (spawnRoWithPass /\ writerId = writableActorId) IN
+     /\ pendingFromActorId' = 0
+     /\ pendingHandleUid' = 0
+     /\ pendingDispatchedInherited' = FALSE
+     /\ staleStoppingWritableId' = IF stopQuarWriter THEN writerId ELSE staleStoppingWritableId
+     /\ staleStoppingWritableInbound' = IF stopQuarWriter THEN writableIsInbound ELSE staleStoppingWritableInbound
+     /\ staleStoppingRoId' = IF (~isQuar /\ roActorId /= 0) THEN roActorId ELSE staleStoppingRoId
+     /\ quarantinedUidToRestoreVar' = IF ~isQuar THEN 0 ELSE quarantinedUidToRestoreVar
+     /\ policyTag' =
+          IF stopQuarWriter \/ spawnRoNoPass THEN 0
+          ELSE IF promotePassiveW THEN 2
+          ELSE policyTag
+     /\ policyUid' =
+          IF stopQuarWriter \/ spawnRoNoPass THEN 0
+          ELSE IF promotePassiveW THEN pendingHandleUid
+          ELSE policyUid
+     /\ writableActorId' =
+          IF stopQuarWriter \/ spawnRoNoPass THEN 0
+          ELSE IF promotePassiveW THEN nextActorId
+          ELSE writableActorId
+     /\ registeredWritableId' =
+          IF stopQuarWriter \/ spawnRoNoPass THEN 0
+          ELSE IF promotePassiveW THEN nextActorId
+          ELSE registeredWritableId
+     /\ writableIsInbound' =
+          IF stopQuarWriter \/ spawnRoNoPass THEN FALSE
+          ELSE IF promotePassiveW THEN TRUE
+          ELSE writableIsInbound
+     /\ writerReadingStopped' =
+          IF stopQuarWriter \/ resumeActiveWriter \/ promotePassiveW \/ spawnRoNoPass THEN FALSE
+          ELSE writerReadingStopped
+     /\ roUid' =
+          IF promotePassiveW THEN 0
+          ELSE IF spawnRoNoPass \/ spawnRoWithPass THEN pendingHandleUid
+          ELSE roUid
+     /\ roActorId' =
+          IF promotePassiveW THEN 0
+          ELSE IF spawnRoNoPass \/ spawnRoWithPass THEN nextActorId
+          ELSE roActorId
+     /\ registeredRoId' =
+          IF promotePassiveW THEN 0
+          ELSE IF spawnRoNoPass \/ spawnRoWithPass THEN nextActorId
+          ELSE registeredRoId
+     /\ roDispatchedOwner' =
+          IF promotePassiveW THEN 0
+          ELSE IF spawnRoNoPass \/ spawnRoWithPass THEN (IF pendingDispatchedInherited THEN pendingHandleUid ELSE 0)
+          ELSE roDispatchedOwner
+     /\ resumableHolderId' =
+          IF bindResumable THEN nextActorId
+          ELSE IF ~isQuar THEN 0
+          ELSE resumableHolderId
+     /\ resumableWriterId' =
+          IF bindResumable THEN writerId
+          ELSE IF ~isQuar THEN 0
+          ELSE resumableWriterId
+     /\ resumableUid' =
+          IF bindResumable THEN pendingHandleUid
+          ELSE IF ~isQuar THEN 0
+          ELSE resumableUid
+     /\ resumableDispatched' =
+          IF bindResumable THEN pendingDispatchedInherited
+          ELSE IF ~isQuar THEN FALSE
+          ELSE resumableDispatched
+     /\ netInboundAssociatedEvents' =
+          IF ~isQuar THEN netInboundAssociatedEvents + 1 ELSE netInboundAssociatedEvents
+     /\ nextActorId' =
+          IF ~isQuar THEN nextActorId + 1 ELSE nextActorId
+     /\ UNCHANGED <<usePassive, refusedUids, explicitQuarantinedUids, everExplicitQuarantinedUids,
+                    emittedQuarantinedEvents, duplicateQuarantineEvent, falseQuarantineSignal,
+                    stashedUid, stashedForWriterId>>
+
+\* 7. TookOver(roActorId, handle)
 CompleteTakeOver ==
+  /\ roActorId /= 0
+  /\ pendingFromActorId = roActorId
+  /\ (pendingHandleUid \in refusedUids => staleStoppingRoId = 0)
+  /\ LET isQuar == (pendingHandleUid \in refusedUids) IN
+     LET dropRes == (resumableHolderId = roActorId) /\ (isQuar \/ resumableUid /= pendingHandleUid) IN
+     /\ pendingFromActorId' = 0
+     /\ pendingHandleUid' = 0
+     /\ pendingDispatchedInherited' = FALSE
+     /\ staleStoppingRoId' = IF isQuar THEN roActorId ELSE staleStoppingRoId
+     /\ registeredRoId' = IF isQuar THEN 0 ELSE registeredRoId
+     /\ roUid' = IF isQuar THEN 0 ELSE pendingHandleUid
+     /\ roActorId' = IF isQuar THEN 0 ELSE roActorId
+     /\ roDispatchedOwner' =
+          IF isQuar THEN 0
+          ELSE IF pendingDispatchedInherited THEN pendingHandleUid
+          ELSE roDispatchedOwner
+     /\ quarantinedUidToRestoreVar' = IF isQuar THEN quarantinedUidToRestoreVar ELSE 0
+     /\ resumableHolderId' = IF dropRes THEN 0 ELSE resumableHolderId
+     /\ resumableWriterId' = IF dropRes THEN 0 ELSE resumableWriterId
+     /\ resumableUid' = IF dropRes THEN 0 ELSE resumableUid
+     /\ resumableDispatched' = IF dropRes THEN FALSE ELSE resumableDispatched
+     /\ UNCHANGED <<usePassive, refusedUids, explicitQuarantinedUids, everExplicitQuarantinedUids,
+                    emittedQuarantinedEvents, duplicateQuarantineEvent, falseQuarantineSignal,
+                    policyTag, policyUid, writableActorId, writableIsInbound, writerReadingStopped,
+                    registeredWritableId, stashedUid, stashedForWriterId,
+                    staleStoppingWritableId, staleStoppingWritableInbound,
+                    netInboundAssociatedEvents, nextActorId>>
+
+\* 8. Read-only endpoint dispatches user message
+RoDispatchMessage ==
   /\ roUid /= 0
-  /\ pendingHandoffUid /= 0
-  /\ IF pendingHandoffUid \in refusedUids
-     THEN /\ staleStoppingRoId' = roActorId
-          /\ roUid' = 0
-          /\ roActorId' = 0
-          /\ roDispatchedOwner' = 0
-          /\ pendingHandoffUid' = 0
-          /\ pendingDispatchedOwner' = 0
-          /\ netInboundAssociatedEvents' = netInboundAssociatedEvents - 1
-     ELSE \* Same EndpointWriter stays alive: NO extra AssociatedEvent emitted!
-          /\ roUid' = pendingHandoffUid
-          /\ roDispatchedOwner' = pendingDispatchedOwner
-          /\ pendingHandoffUid' = 0
-          /\ pendingDispatchedOwner' = 0
-          /\ UNCHANGED <<roActorId, staleStoppingRoId, netInboundAssociatedEvents>>
-  /\ UNCHANGED <<refusedUids, writableUid, writableActorId, staleStoppingWritableId,
-                 nextActorId, falseQuarantineSignal>>
+  /\ roDispatchedOwner' = roUid
+  /\ resumableDispatched' = IF resumableHolderId = roActorId THEN TRUE ELSE resumableDispatched
+  /\ UNCHANGED <<usePassive, refusedUids, explicitQuarantinedUids, everExplicitQuarantinedUids,
+                 emittedQuarantinedEvents, duplicateQuarantineEvent, falseQuarantineSignal,
+                 quarantinedUidToRestoreVar, policyTag, policyUid, writableActorId,
+                 writableIsInbound, writerReadingStopped, registeredWritableId,
+                 roUid, roActorId, registeredRoId, resumableHolderId,
+                 resumableWriterId, resumableUid, pendingFromActorId, pendingHandleUid,
+                 pendingDispatchedInherited, stashedUid, stashedForWriterId,
+                 staleStoppingWritableId, staleStoppingWritableInbound, staleStoppingRoId,
+                 netInboundAssociatedEvents, nextActorId>>
 
-\* Late Terminated(oldWritable) arrives after a replacement writable endpoint may already be registered!
-LateWritableTerminated ==
+\* 9. Supervisor transient failure on active writableActorId
+SupervisorWritableTransientFailure ==
+  /\ policyTag \in {1, 2}
+  /\ staleStoppingWritableId = 0
+  /\ LET restoreQ == (policyTag = 1 /\ quarantinedUidToRestoreVar /= 0 /\ roUid = 0) IN
+     LET dropRes == (resumableWriterId = writableActorId) IN
+     /\ staleStoppingWritableId' = writableActorId
+     /\ staleStoppingWritableInbound' = writableIsInbound
+     /\ registeredWritableId' = 0
+     /\ policyTag' = IF restoreQ THEN 4 ELSE 3
+     /\ policyUid' = IF restoreQ THEN quarantinedUidToRestoreVar ELSE 0
+     /\ resumableHolderId' = IF dropRes THEN 0 ELSE resumableHolderId
+     /\ resumableWriterId' = IF dropRes THEN 0 ELSE resumableWriterId
+     /\ resumableUid' = IF dropRes THEN 0 ELSE resumableUid
+     /\ resumableDispatched' = IF dropRes THEN FALSE ELSE resumableDispatched
+     /\ writableActorId' = 0
+     /\ writableIsInbound' = FALSE
+     /\ writerReadingStopped' = FALSE
+     /\ UNCHANGED <<usePassive, refusedUids, explicitQuarantinedUids, everExplicitQuarantinedUids,
+                    emittedQuarantinedEvents, duplicateQuarantineEvent, falseQuarantineSignal,
+                    quarantinedUidToRestoreVar, roUid, roActorId, registeredRoId,
+                    roDispatchedOwner, pendingFromActorId, pendingHandleUid,
+                    pendingDispatchedInherited, stashedUid, stashedForWriterId, staleStoppingRoId,
+                    netInboundAssociatedEvents, nextActorId>>
+
+\* 10. Supervisor transient failure on active read-only endpoint
+SupervisorReadOnlyTransientFailure ==
+  /\ roActorId /= 0
+  /\ staleStoppingRoId = 0
+  /\ staleStoppingRoId' = roActorId
+  /\ registeredRoId' = 0
+  /\ roUid' = 0
+  /\ roActorId' = 0
+  /\ roDispatchedOwner' = 0
+  /\ UNCHANGED <<usePassive, refusedUids, explicitQuarantinedUids, everExplicitQuarantinedUids,
+                 emittedQuarantinedEvents, duplicateQuarantineEvent, falseQuarantineSignal,
+                 quarantinedUidToRestoreVar, policyTag, policyUid, writableActorId,
+                 writableIsInbound, writerReadingStopped, registeredWritableId,
+                 resumableHolderId, resumableWriterId, resumableUid, resumableDispatched,
+                 pendingFromActorId, pendingHandleUid, pendingDispatchedInherited,
+                 stashedUid, stashedForWriterId, staleStoppingWritableId,
+                 staleStoppingWritableInbound, netInboundAssociatedEvents, nextActorId>>
+
+\* 11a. Supervisor HopelessAssociation(Some(u)) from active writable actor
+SupervisorActiveHopelessKnown(u) ==
+  /\ u \in UIDS
+  /\ policyTag \in {1, 2}
+  /\ staleStoppingWritableId = 0
+  /\ (roUid = u => staleStoppingRoId = 0)
+  /\ LET alreadyExplicit == u \in explicitQuarantinedUids IN
+     LET hasOtherRo == (roUid /= 0 /\ roUid /= u) IN
+     LET stopRo == (roUid = u) IN
+     LET dropRes ==
+           resumableHolderId /= 0
+             /\ (resumableUid = u \/ resumableWriterId = writableActorId \/ (stopRo /\ resumableHolderId = roActorId)) IN
+     LET dropPend ==
+           pendingFromActorId /= 0
+             /\ (pendingHandleUid = u \/ pendingFromActorId = writableActorId \/ (stopRo /\ pendingFromActorId = roActorId)) IN
+     /\ refusedUids' = refusedUids \cup {u}
+     /\ explicitQuarantinedUids' = explicitQuarantinedUids \cup {u}
+     /\ everExplicitQuarantinedUids' = everExplicitQuarantinedUids \cup {u}
+     /\ emittedQuarantinedEvents' =
+          IF alreadyExplicit THEN emittedQuarantinedEvents ELSE emittedQuarantinedEvents \cup {u}
+     /\ staleStoppingWritableId' = writableActorId
+     /\ staleStoppingWritableInbound' = writableIsInbound
+     /\ registeredWritableId' = 0
+     /\ writableActorId' = 0
+     /\ writableIsInbound' = FALSE
+     /\ writerReadingStopped' = FALSE
+     /\ policyTag' = IF hasOtherRo THEN 0 ELSE 4
+     /\ policyUid' = IF hasOtherRo THEN 0 ELSE u
+     /\ quarantinedUidToRestoreVar' = IF hasOtherRo THEN quarantinedUidToRestoreVar ELSE u
+     /\ staleStoppingRoId' = IF stopRo THEN roActorId ELSE staleStoppingRoId
+     /\ registeredRoId' = IF stopRo THEN 0 ELSE registeredRoId
+     /\ roUid' = IF stopRo THEN 0 ELSE roUid
+     /\ roActorId' = IF stopRo THEN 0 ELSE roActorId
+     /\ roDispatchedOwner' = IF stopRo THEN 0 ELSE roDispatchedOwner
+     /\ resumableHolderId' = IF dropRes THEN 0 ELSE resumableHolderId
+     /\ resumableWriterId' = IF dropRes THEN 0 ELSE resumableWriterId
+     /\ resumableUid' = IF dropRes THEN 0 ELSE resumableUid
+     /\ resumableDispatched' = IF dropRes THEN FALSE ELSE resumableDispatched
+     /\ pendingFromActorId' = IF dropPend THEN 0 ELSE pendingFromActorId
+     /\ pendingHandleUid' = IF dropPend THEN 0 ELSE pendingHandleUid
+     /\ pendingDispatchedInherited' = IF dropPend THEN FALSE ELSE pendingDispatchedInherited
+     /\ stashedUid' = IF stashedUid = u THEN 0 ELSE stashedUid
+     /\ stashedForWriterId' = IF stashedUid = u THEN 0 ELSE stashedForWriterId
+     /\ UNCHANGED <<usePassive, duplicateQuarantineEvent, falseQuarantineSignal,
+                    netInboundAssociatedEvents, nextActorId>>
+
+\* 11b. Supervisor HopelessAssociation(Some(u)) from already-superseded stopping writable actor!
+SupervisorStaleHopelessKnown(u) ==
+  /\ u \in UIDS
   /\ staleStoppingWritableId /= 0
-  /\ staleStoppingWritableId' = 0
-  \* Fixed EndpointRegistry.unregisterEndpoint only removes addressToWritable if Pass(endpoint, _) matches:
-  /\ IF writableActorId = staleStoppingWritableId
-     THEN /\ writableUid' = 0
-          /\ writableActorId' = 0
-     ELSE /\ UNCHANGED <<writableUid, writableActorId>>
-  /\ UNCHANGED <<refusedUids, roUid, roActorId, staleStoppingRoId, roDispatchedOwner,
-                 pendingHandoffUid, pendingDispatchedOwner, nextActorId,
-                 netInboundAssociatedEvents, falseQuarantineSignal>>
+  /\ ~(policyTag = 2 /\ policyUid = u)
+  /\ (roUid = u => staleStoppingRoId = 0)
+  /\ LET alreadyExplicit == u \in explicitQuarantinedUids IN
+     LET hasOtherRo == (roUid /= 0 /\ roUid /= u) IN
+     LET keepPolicy == (policyTag \in {1, 2}) \/ hasOtherRo IN
+     LET stopRo == (roUid = u) IN
+     LET dropRes == resumableHolderId /= 0 /\ (resumableUid = u \/ (stopRo /\ resumableHolderId = roActorId)) IN
+     LET dropPend == pendingFromActorId /= 0 /\ (pendingHandleUid = u \/ (stopRo /\ pendingFromActorId = roActorId)) IN
+     /\ refusedUids' = refusedUids \cup {u}
+     /\ explicitQuarantinedUids' = explicitQuarantinedUids \cup {u}
+     /\ everExplicitQuarantinedUids' = everExplicitQuarantinedUids \cup {u}
+     /\ emittedQuarantinedEvents' =
+          IF alreadyExplicit THEN emittedQuarantinedEvents ELSE emittedQuarantinedEvents \cup {u}
+     /\ policyTag' = IF keepPolicy THEN policyTag ELSE 4
+     /\ policyUid' = IF keepPolicy THEN policyUid ELSE u
+     /\ quarantinedUidToRestoreVar' =
+          IF keepPolicy THEN (IF HasConfirmedOtherIncarnation(u) THEN quarantinedUidToRestoreVar ELSE u)
+          ELSE u
+     /\ staleStoppingRoId' = IF stopRo THEN roActorId ELSE staleStoppingRoId
+     /\ registeredRoId' = IF stopRo THEN 0 ELSE registeredRoId
+     /\ roUid' = IF stopRo THEN 0 ELSE roUid
+     /\ roActorId' = IF stopRo THEN 0 ELSE roActorId
+     /\ roDispatchedOwner' = IF stopRo THEN 0 ELSE roDispatchedOwner
+     /\ resumableHolderId' = IF dropRes THEN 0 ELSE resumableHolderId
+     /\ resumableWriterId' = IF dropRes THEN 0 ELSE resumableWriterId
+     /\ resumableUid' = IF dropRes THEN 0 ELSE resumableUid
+     /\ resumableDispatched' = IF dropRes THEN FALSE ELSE resumableDispatched
+     /\ pendingFromActorId' = IF dropPend THEN 0 ELSE pendingFromActorId
+     /\ pendingHandleUid' = IF dropPend THEN 0 ELSE pendingHandleUid
+     /\ pendingDispatchedInherited' = IF dropPend THEN FALSE ELSE pendingDispatchedInherited
+     /\ stashedUid' = IF stashedUid = u THEN 0 ELSE stashedUid
+     /\ stashedForWriterId' = IF stashedUid = u THEN 0 ELSE stashedForWriterId
+     /\ UNCHANGED <<usePassive, duplicateQuarantineEvent, falseQuarantineSignal,
+                    writableActorId, writableIsInbound, writerReadingStopped,
+                    registeredWritableId, staleStoppingWritableId,
+                    staleStoppingWritableInbound, netInboundAssociatedEvents, nextActorId>>
 
-\* Late Terminated(oldRo) arrives after a replacement read-only endpoint may already be registered!
-LateRoTerminated ==
+\* 12a. Terminated(staleStoppingWritableId)
+StoppingWritableTerminated ==
+  /\ staleStoppingWritableId /= 0
+  /\ (pendingFromActorId = staleStoppingWritableId /\ roActorId /= 0 => staleStoppingRoId = 0)
+  /\ nextActorId <= 10
+  /\ LET aid == staleStoppingWritableId IN
+     LET evAfterStop == IF staleStoppingWritableInbound THEN netInboundAssociatedEvents - 1 ELSE netInboundAssociatedEvents IN
+     LET hasPend == (pendingFromActorId = aid) IN
+     LET validPend == (hasPend /\ ~(pendingHandleUid \in refusedUids)) IN
+     LET hasLivePass == (policyTag \in {1, 2}) IN
+     LET promoteW == (validPend /\ ~hasLivePass /\ usePassive) IN
+     LET spawnRo == (validPend /\ ~promoteW) IN
+     /\ staleStoppingWritableId' = 0
+     /\ staleStoppingWritableInbound' = FALSE
+     /\ stashedUid' = IF stashedForWriterId = aid THEN 0 ELSE stashedUid
+     /\ stashedForWriterId' = IF stashedForWriterId = aid THEN 0 ELSE stashedForWriterId
+     /\ pendingFromActorId' = IF hasPend THEN 0 ELSE pendingFromActorId
+     /\ pendingHandleUid' = IF hasPend THEN 0 ELSE pendingHandleUid
+     /\ pendingDispatchedInherited' = IF hasPend THEN FALSE ELSE pendingDispatchedInherited
+     /\ quarantinedUidToRestoreVar' = IF validPend THEN 0 ELSE quarantinedUidToRestoreVar
+     /\ netInboundAssociatedEvents' = IF validPend THEN evAfterStop + 1 ELSE evAfterStop
+     /\ nextActorId' = IF validPend THEN nextActorId + 1 ELSE nextActorId
+     /\ policyTag' =
+          IF promoteW THEN 2
+          ELSE IF spawnRo /\ ~hasLivePass THEN 0
+          ELSE policyTag
+     /\ policyUid' =
+          IF promoteW THEN pendingHandleUid
+          ELSE IF spawnRo /\ ~hasLivePass THEN 0
+          ELSE policyUid
+     /\ writableActorId' = IF promoteW THEN nextActorId ELSE writableActorId
+     /\ registeredWritableId' = IF promoteW THEN nextActorId ELSE registeredWritableId
+     /\ writableIsInbound' = IF promoteW THEN TRUE ELSE writableIsInbound
+     /\ writerReadingStopped' = IF promoteW THEN FALSE ELSE writerReadingStopped
+     /\ staleStoppingRoId' = IF spawnRo /\ roActorId /= 0 THEN roActorId ELSE staleStoppingRoId
+     /\ roUid' = IF spawnRo THEN pendingHandleUid ELSE roUid
+     /\ roActorId' = IF spawnRo THEN nextActorId ELSE roActorId
+     /\ registeredRoId' = IF spawnRo THEN nextActorId ELSE registeredRoId
+     /\ roDispatchedOwner' =
+          IF spawnRo THEN (IF pendingDispatchedInherited THEN pendingHandleUid ELSE 0)
+          ELSE roDispatchedOwner
+     /\ resumableHolderId' = IF promoteW THEN 0 ELSE resumableHolderId
+     /\ resumableWriterId' = IF promoteW THEN 0 ELSE resumableWriterId
+     /\ resumableUid' = IF promoteW THEN 0 ELSE resumableUid
+     /\ resumableDispatched' = IF promoteW THEN FALSE ELSE resumableDispatched
+     /\ UNCHANGED <<usePassive, refusedUids, explicitQuarantinedUids, everExplicitQuarantinedUids,
+                    emittedQuarantinedEvents, duplicateQuarantineEvent, falseQuarantineSignal>>
+
+\* 12b. Terminated(staleStoppingRoId)
+StoppingRoTerminated ==
   /\ staleStoppingRoId /= 0
-  /\ staleStoppingRoId' = 0
-  \* Fixed EndpointRegistry.unregisterEndpoint only removes addressToReadonly if (endpoint, _) matches:
-  /\ IF roActorId = staleStoppingRoId
-     THEN /\ roUid' = 0
-          /\ roActorId' = 0
-          /\ roDispatchedOwner' = 0
-          /\ netInboundAssociatedEvents' = netInboundAssociatedEvents - 1
-     ELSE /\ UNCHANGED <<roUid, roActorId, roDispatchedOwner, netInboundAssociatedEvents>>
-  /\ UNCHANGED <<refusedUids, writableUid, writableActorId, staleStoppingWritableId,
-                 pendingHandoffUid, pendingDispatchedOwner, nextActorId, falseQuarantineSignal>>
+  /\ nextActorId <= 10
+  /\ LET aid == staleStoppingRoId IN
+     LET evAfterStop == netInboundAssociatedEvents - 1 IN
+     LET hasPend == (pendingFromActorId = aid) IN
+     LET validPend == (hasPend /\ ~(pendingHandleUid \in refusedUids)) IN
+     LET quarPend == (hasPend /\ (pendingHandleUid \in refusedUids)) IN
+     LET hasLivePass == (policyTag \in {1, 2}) IN
+     LET promoteW == (validPend /\ ~hasLivePass /\ usePassive) IN
+     LET spawnRo == (validPend /\ ~promoteW) IN
+     LET inheritRes == (spawnRo /\ resumableHolderId = aid /\ resumableUid = pendingHandleUid) IN
+     LET transferResToActiveRo ==
+           (resumableHolderId = aid)
+             /\ (quarPend \/ ~hasPend)
+             /\ (policyTag = 2 /\ writableActorId = resumableWriterId /\ policyUid = resumableUid)
+             /\ (roActorId /= 0 /\ roUid = resumableUid) IN
+     LET keepForPendingWriter ==
+           (resumableHolderId = aid)
+             /\ (quarPend \/ ~hasPend)
+             /\ (policyTag = 2 /\ writableActorId = resumableWriterId /\ policyUid = resumableUid)
+             /\ (pendingFromActorId = writableActorId /\ pendingHandleUid = resumableUid) IN
+     LET resumeOnDeath ==
+           (resumableHolderId = aid)
+             /\ (quarPend \/ ~hasPend)
+             /\ (policyTag = 2 /\ writableActorId = resumableWriterId /\ policyUid = resumableUid)
+             /\ ~keepForPendingWriter
+             /\ ~transferResToActiveRo IN
+     /\ staleStoppingRoId' = IF spawnRo /\ roActorId /= 0 THEN roActorId ELSE 0
+     /\ stashedUid' = IF stashedForWriterId = aid THEN 0 ELSE stashedUid
+     /\ stashedForWriterId' = IF stashedForWriterId = aid THEN 0 ELSE stashedForWriterId
+     /\ pendingFromActorId' = IF hasPend THEN 0 ELSE pendingFromActorId
+     /\ pendingHandleUid' = IF hasPend THEN 0 ELSE pendingHandleUid
+     /\ pendingDispatchedInherited' =
+          IF hasPend THEN FALSE
+          ELSE IF keepForPendingWriter /\ resumableDispatched THEN TRUE
+          ELSE pendingDispatchedInherited
+     /\ quarantinedUidToRestoreVar' = IF validPend THEN 0 ELSE quarantinedUidToRestoreVar
+     /\ netInboundAssociatedEvents' = IF validPend THEN evAfterStop + 1 ELSE evAfterStop
+     /\ nextActorId' = IF validPend THEN nextActorId + 1 ELSE nextActorId
+     /\ policyTag' =
+          IF promoteW THEN 2
+          ELSE IF spawnRo /\ ~hasLivePass THEN 0
+          ELSE policyTag
+     /\ policyUid' =
+          IF promoteW THEN pendingHandleUid
+          ELSE IF spawnRo /\ ~hasLivePass THEN 0
+          ELSE policyUid
+     /\ writableActorId' = IF promoteW THEN nextActorId ELSE writableActorId
+     /\ registeredWritableId' = IF promoteW THEN nextActorId ELSE registeredWritableId
+     /\ writableIsInbound' = IF promoteW THEN TRUE ELSE writableIsInbound
+     /\ writerReadingStopped' =
+          IF promoteW \/ resumeOnDeath THEN FALSE ELSE writerReadingStopped
+     /\ roUid' = IF spawnRo THEN pendingHandleUid ELSE roUid
+     /\ roActorId' = IF spawnRo THEN nextActorId ELSE roActorId
+     /\ registeredRoId' = IF spawnRo THEN nextActorId ELSE registeredRoId
+     /\ roDispatchedOwner' =
+          IF spawnRo THEN (IF pendingDispatchedInherited THEN pendingHandleUid ELSE 0)
+          ELSE IF transferResToActiveRo /\ resumableDispatched THEN roUid
+          ELSE roDispatchedOwner
+     /\ resumableHolderId' =
+          IF inheritRes THEN nextActorId
+          ELSE IF transferResToActiveRo THEN roActorId
+          ELSE IF promoteW \/ resumableHolderId = aid THEN 0
+          ELSE resumableHolderId
+     /\ resumableWriterId' =
+          IF inheritRes \/ transferResToActiveRo THEN resumableWriterId
+          ELSE IF promoteW \/ resumableHolderId = aid THEN 0
+          ELSE resumableWriterId
+     /\ resumableUid' =
+          IF inheritRes \/ transferResToActiveRo THEN resumableUid
+          ELSE IF promoteW \/ resumableHolderId = aid THEN 0
+          ELSE resumableUid
+     /\ resumableDispatched' =
+          IF inheritRes THEN (resumableDispatched \/ pendingDispatchedInherited)
+          ELSE IF transferResToActiveRo THEN (resumableDispatched \/ roDispatchedOwner /= 0)
+          ELSE IF promoteW \/ resumableHolderId = aid THEN FALSE
+          ELSE resumableDispatched
+     /\ UNCHANGED <<usePassive, refusedUids, explicitQuarantinedUids, everExplicitQuarantinedUids,
+                    emittedQuarantinedEvents, duplicateQuarantineEvent, falseQuarantineSignal,
+                    staleStoppingWritableId, staleStoppingWritableInbound>>
+
+\* 13. Prune expired fenced-only UID while active explicitly quarantined UIDs remain
+PruneExpiredFencedUid(u) ==
+  /\ u \in UIDS
+  /\ u \in refusedUids
+  /\ ~(u \in explicitQuarantinedUids)
+  /\ refusedUids' = refusedUids \ {u}
+  /\ UNCHANGED <<usePassive, explicitQuarantinedUids, everExplicitQuarantinedUids,
+                 emittedQuarantinedEvents, duplicateQuarantineEvent, falseQuarantineSignal,
+                 quarantinedUidToRestoreVar, policyTag, policyUid, writableActorId,
+                 writableIsInbound, writerReadingStopped, registeredWritableId,
+                 roUid, roActorId, registeredRoId, roDispatchedOwner,
+                 resumableHolderId, resumableWriterId, resumableUid, resumableDispatched,
+                 pendingFromActorId, pendingHandleUid, pendingDispatchedInherited,
+                 stashedUid, stashedForWriterId, staleStoppingWritableId,
+                 staleStoppingWritableInbound, staleStoppingRoId,
+                 netInboundAssociatedEvents, nextActorId>>
 
 Next ==
   \/ \E u \in UIDS: QuarantineKnownUid(u)
   \/ QuarantineUnknownUid
+  \/ OutboundSendCreateProbe
+  \/ \E u \in UIDS: OutboundGotUid(u)
+  \/ \E idle \in {FALSE, TRUE}: UnstashInbound(idle)
   \/ \E u \in UIDS: InboundConnect(u)
+  \/ CompletePassiveStopReading
   \/ CompleteTakeOver
-  \/ LateWritableTerminated
-  \/ LateRoTerminated
+  \/ RoDispatchMessage
+  \/ SupervisorWritableTransientFailure
+  \/ SupervisorReadOnlyTransientFailure
+  \/ \E u \in UIDS: SupervisorActiveHopelessKnown(u)
+  \/ \E u \in UIDS: SupervisorStaleHopelessKnown(u)
+  \/ StoppingWritableTerminated
+  \/ StoppingRoTerminated
+  \/ \E u \in UIDS: PruneExpiredFencedUid(u)
+
+\* === SAFETY INVARIANTS ===
 
 InvNoQuarantinedUidActive ==
+  /\ (policyTag = 2 => ~(policyUid \in refusedUids))
   /\ (roUid /= 0 => ~(roUid \in refusedUids))
-  /\ (writableUid /= 0 => ~(writableUid \in refusedUids))
-  /\ (pendingHandoffUid /= 0 => ~(pendingHandoffUid \in refusedUids))
+  /\ (pendingHandleUid /= 0 => ~(pendingHandleUid \in refusedUids))
 
 InvStrictUidIsolation ==
-  (roUid /= 0) =>
-    (/\ roDispatchedOwner = roUid
-     /\ (writableUid /= 0 => writableUid = roUid))
-
-InvBalancedInboundLifecycleEvents ==
-  netInboundAssociatedEvents = (IF roUid /= 0 THEN 1 ELSE 0)
-
-InvNoFalseQuarantineSignal ==
-  falseQuarantineSignal = FALSE
+  /\ ((roUid /= 0 /\ policyTag = 2) => (roUid = policyUid))
+  /\ (roUid /= 0 => (roDispatchedOwner = 0 \/ roDispatchedOwner = roUid))
+  /\ ((resumableHolderId /= 0 /\ resumableHolderId = roActorId) => (roUid /= 0 /\ resumableUid = roUid))
 
 InvRegistryActorIdConsistency ==
+  /\ registeredWritableId = (IF policyTag \in {1, 2} THEN writableActorId ELSE 0)
+  /\ registeredRoId = roActorId
+  /\ ((policyTag \in {1, 2}) <=> (writableActorId /= 0))
+  /\ (policyTag = 2 => policyUid /= 0)
+  /\ (policyTag \in {0, 1, 3} => policyUid = 0)
   /\ ((roUid /= 0) <=> (roActorId /= 0))
-  /\ ((writableUid /= 0) <=> (writableActorId /= 0))
+  /\ (writableActorId /= 0 => writableActorId /= staleStoppingWritableId)
+  /\ (roActorId /= 0 => roActorId /= staleStoppingRoId)
+
+InvRefusedUidRetention ==
+  explicitQuarantinedUids \subseteq refusedUids
+
+InvNoFalseQuarantineSignal ==
+  /\ falseQuarantineSignal = FALSE
+  /\ duplicateQuarantineEvent = FALSE
+  /\ emittedQuarantinedEvents = everExplicitQuarantinedUids
+
+InvProbeRestoreIsolation ==
+  /\ (policyTag = 4 => (policyUid \in explicitQuarantinedUids /\ roUid = 0))
+  /\ (quarantinedUidToRestoreVar /= 0 =>
+        (/\ quarantinedUidToRestoreVar \in explicitQuarantinedUids
+         /\ policyTag /= 2
+         /\ roUid = 0))
+
+InvBalancedInboundLifecycleEvents ==
+  netInboundAssociatedEvents = LiveInboundCount
+
+InvAtMostOnePendingHandoff ==
+  ((pendingFromActorId /= 0) <=> (pendingHandleUid /= 0))
+
+InvOutboundReaderNeverWedged ==
+  /\ ((policyTag = 2 /\ writerReadingStopped) =>
+        (pendingFromActorId = writableActorId
+         \/ (resumableHolderId /= 0
+             /\ (resumableHolderId = roActorId \/ resumableHolderId = staleStoppingRoId)
+             /\ resumableWriterId = writableActorId
+             /\ resumableUid = policyUid)))
+  /\ ((roActorId /= 0 /\ resumableHolderId = roActorId /\ resumableWriterId = writableActorId
+       /\ policyTag = 2 /\ policyUid = roUid) =>
+        writerReadingStopped)
 
 InvIssue4494ManagerAll ==
   /\ InvNoQuarantinedUidActive
   /\ InvStrictUidIsolation
-  /\ InvBalancedInboundLifecycleEvents
-  /\ InvNoFalseQuarantineSignal
   /\ InvRegistryActorIdConsistency
+  /\ InvRefusedUidRetention
+  /\ InvNoFalseQuarantineSignal
+  /\ InvProbeRestoreIsolation
+  /\ InvBalancedInboundLifecycleEvents
+  /\ InvAtMostOnePendingHandoff
+  /\ InvOutboundReaderNeverWedged
+
+\* Structural inductive strengthening for unbounded 1-step SMT inductive proof:
+IndInvIssue4494Manager ==
+  /\ usePassive \in {TRUE, FALSE}
+  /\ refusedUids \in SUBSET UIDS
+  /\ explicitQuarantinedUids \in SUBSET UIDS
+  /\ everExplicitQuarantinedUids \in SUBSET UIDS
+  /\ emittedQuarantinedEvents \in SUBSET UIDS
+  /\ duplicateQuarantineEvent \in {FALSE, TRUE}
+  /\ falseQuarantineSignal \in {FALSE, TRUE}
+  /\ quarantinedUidToRestoreVar \in UID_OR_ZERO
+  /\ policyTag \in POLICY_TAGS
+  /\ policyUid \in UID_OR_ZERO
+  /\ writableActorId \in 0..10
+  /\ writableIsInbound \in {FALSE, TRUE}
+  /\ writerReadingStopped \in {FALSE, TRUE}
+  /\ registeredWritableId \in 0..10
+  /\ roUid \in UID_OR_ZERO
+  /\ roActorId \in 0..10
+  /\ registeredRoId \in 0..10
+  /\ roDispatchedOwner \in UID_OR_ZERO
+  /\ resumableHolderId \in 0..10
+  /\ resumableWriterId \in 0..10
+  /\ resumableUid \in UID_OR_ZERO
+  /\ resumableDispatched \in {FALSE, TRUE}
+  /\ pendingFromActorId \in 0..10
+  /\ pendingHandleUid \in UID_OR_ZERO
+  /\ pendingDispatchedInherited \in {FALSE, TRUE}
+  /\ stashedUid \in UID_OR_ZERO
+  /\ stashedForWriterId \in 0..10
+  /\ staleStoppingWritableId \in 0..10
+  /\ staleStoppingWritableInbound \in {FALSE, TRUE}
+  /\ staleStoppingRoId \in 0..10
+  /\ netInboundAssociatedEvents \in 0..4
+  /\ nextActorId \in 1..11
+  /\ InvIssue4494ManagerAll
+  /\ explicitQuarantinedUids = everExplicitQuarantinedUids
+  /\ (policyTag \in POLICY_TAGS)
+  /\ (policyUid \in UID_OR_ZERO)
+  /\ (roUid \in UID_OR_ZERO)
+  /\ (roDispatchedOwner \in UID_OR_ZERO)
+  /\ (quarantinedUidToRestoreVar \in UID_OR_ZERO)
+  /\ (pendingHandleUid \in UID_OR_ZERO)
+  /\ (stashedUid \in UID_OR_ZERO)
+  /\ (resumableUid \in UID_OR_ZERO)
+  /\ ((stashedUid /= 0) <=> (stashedForWriterId /= 0))
+  /\ (stashedForWriterId /= 0 =>
+        (stashedForWriterId = writableActorId \/ stashedForWriterId = staleStoppingWritableId))
+  /\ (resumableHolderId = 0 => (resumableWriterId = 0 /\ resumableUid = 0 /\ ~resumableDispatched))
+  /\ (resumableHolderId /= 0 => (resumableWriterId /= 0 /\ resumableUid /= 0))
+  /\ ((pendingFromActorId = writableActorId /\ writableActorId /= 0) => (roActorId = 0 /\ writerReadingStopped))
+  /\ ((resumableHolderId /= 0 /\ resumableWriterId = writableActorId) => writerReadingStopped)
+  /\ (roUid = 0 => roDispatchedOwner = 0)
+  /\ ((policyTag = 2 /\ pendingHandleUid /= 0) => pendingHandleUid = policyUid)
+  /\ ((roUid /= 0 /\ pendingHandleUid /= 0) => (pendingFromActorId = roActorId /\ pendingHandleUid = roUid))
+  /\ ((stashedForWriterId = writableActorId /\ writableActorId /= 0) => policyTag = 1)
+  /\ ((resumableHolderId /= 0 /\ pendingFromActorId /= 0) =>
+        (pendingFromActorId = roActorId \/ pendingFromActorId = staleStoppingRoId))
+  /\ (resumableHolderId /= 0 =>
+        ((resumableHolderId = roActorId \/ resumableHolderId = staleStoppingRoId)
+         /\ policyTag = 2
+         /\ resumableWriterId = writableActorId
+         /\ resumableUid = policyUid
+         /\ ~(resumableUid \in refusedUids)))
+  /\ (~(policyTag \in {1, 2}) => (~writableIsInbound /\ ~writerReadingStopped))
+  /\ (staleStoppingWritableId = 0 => ~staleStoppingWritableInbound)
+  /\ (pendingFromActorId /= 0 =>
+        ((pendingFromActorId = writableActorId /\ policyTag = 2 /\ pendingHandleUid = policyUid)
+         \/ (pendingFromActorId = roActorId /\ roActorId /= 0 /\ pendingHandleUid = roUid)
+         \/ (pendingFromActorId = staleStoppingWritableId /\ staleStoppingWritableId /= 0)
+         \/ (pendingFromActorId = staleStoppingRoId /\ staleStoppingRoId /= 0)))
+  /\ (pendingFromActorId = staleStoppingRoId /\ staleStoppingRoId /= 0 /\ resumableHolderId = staleStoppingRoId =>
+        pendingHandleUid = resumableUid)
+  /\ (writableActorId /= 0 =>
+        (writableActorId < nextActorId
+         /\ writableActorId /= roActorId
+         /\ writableActorId /= staleStoppingRoId))
+  /\ (roActorId /= 0 =>
+        (roActorId < nextActorId
+         /\ roActorId /= staleStoppingWritableId))
+  /\ (staleStoppingWritableId /= 0 =>
+        (staleStoppingWritableId < nextActorId
+         /\ staleStoppingWritableId /= staleStoppingRoId))
+  /\ (staleStoppingRoId /= 0 => staleStoppingRoId < nextActorId)
+  /\ (nextActorId >= 1)
 
 ====

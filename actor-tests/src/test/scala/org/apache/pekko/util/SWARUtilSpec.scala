@@ -279,6 +279,73 @@ class SWARUtilSpec extends AnyWordSpec with Matchers {
       arr(2) should ===(0x02.toByte)
       arr(3) should ===(0.toByte)
     }
+    "getIndex, getLastIndex, and getLongNative support both big-endian and little-endian SWAR words" in {
+      SWARUtil.getIndex(0L, isBigEndian = true) should ===(8)
+      SWARUtil.getIndex(0L, isBigEndian = false) should ===(8)
+      SWARUtil.getIndex(0L) should ===(8)
+      SWARUtil.getIndexNative(0L) should ===(8)
+      SWARUtil.getLastIndex(0L, isBigEndian = true) should ===(-1)
+      SWARUtil.getLastIndex(0L, isBigEndian = false) should ===(-1)
+      SWARUtil.getLastIndex(0L) should ===(-1)
+      SWARUtil.getLastIndexNative(0L) should ===(-1)
+
+      val targetBytes = Seq[Byte](0x00.toByte, 0x7F.toByte, 0x80.toByte, 0xFF.toByte, '\r'.toByte)
+      for (target <- targetBytes) {
+        val filler: Byte = (target ^ 0x55).toByte
+        val pat = SWARUtil.compilePattern(target)
+        for (lane <- 0 until 8) {
+          val arr = Array.fill[Byte](8)(filler)
+          arr(lane) = target
+          // Single match at `lane`
+          val beWord = SWARUtil.getLong(arr, 0, ByteOrder.BIG_ENDIAN)
+          val leWord = SWARUtil.getLong(arr, 0, ByteOrder.LITTLE_ENDIAN)
+          val nativeWord = SWARUtil.getLongNative(arr, 0)
+          val beMatched = SWARUtil.applyPattern(beWord, pat)
+          val leMatched = SWARUtil.applyPattern(leWord, pat)
+          val nativeMatched = SWARUtil.applyPattern(nativeWord, pat)
+          SWARUtil.getIndex(beMatched, isBigEndian = true) should ===(lane)
+          SWARUtil.getIndex(beMatched) should ===(lane)
+          SWARUtil.getIndex(leMatched, isBigEndian = false) should ===(lane)
+          SWARUtil.getIndexNative(nativeMatched) should ===(lane)
+          SWARUtil.getLastIndex(beMatched, isBigEndian = true) should ===(lane)
+          SWARUtil.getLastIndex(beMatched) should ===(lane)
+          SWARUtil.getLastIndex(leMatched, isBigEndian = false) should ===(lane)
+          SWARUtil.getLastIndexNative(nativeMatched) should ===(lane)
+
+          // Multiple matches: lowest lane wins for getIndex, highest lane wins for getLastIndex
+          if (lane < 7) {
+            arr(7) = target
+            val beMulti = SWARUtil.applyPattern(SWARUtil.getLong(arr, 0, ByteOrder.BIG_ENDIAN), pat)
+            val leMulti = SWARUtil.applyPattern(SWARUtil.getLong(arr, 0, ByteOrder.LITTLE_ENDIAN), pat)
+            val nativeMulti = SWARUtil.applyPattern(SWARUtil.getLongNative(arr, 0), pat)
+            SWARUtil.getIndex(beMulti, isBigEndian = true) should ===(lane)
+            SWARUtil.getIndex(leMulti, isBigEndian = false) should ===(lane)
+            SWARUtil.getIndexNative(nativeMulti) should ===(lane)
+            SWARUtil.getLastIndex(beMulti, isBigEndian = true) should ===(7)
+            SWARUtil.getLastIndex(leMulti, isBigEndian = false) should ===(7)
+            SWARUtil.getLastIndexNative(nativeMulti) should ===(7)
+          }
+        }
+      }
+
+      // Two-byte joint filter produces identical index in BE, LE, and native byte order
+      val buf = Array[Byte](0x80.toByte, 0x80.toByte, 0x80.toByte, 0x80.toByte, 0xFF.toByte, 0x80.toByte, 0xFF.toByte,
+        0x00.toByte, 0x00.toByte)
+      val p0 = SWARUtil.compilePattern(0x80.toByte)
+      val p1 = SWARUtil.compilePattern(0xFF.toByte)
+      val beJoint = SWARUtil.applyPattern(SWARUtil.getLong(buf, 0, ByteOrder.BIG_ENDIAN), p0) &
+        SWARUtil.applyPattern(SWARUtil.getLong(buf, 1, ByteOrder.BIG_ENDIAN), p1)
+      val leJoint = SWARUtil.applyPattern(SWARUtil.getLong(buf, 0, ByteOrder.LITTLE_ENDIAN), p0) &
+        SWARUtil.applyPattern(SWARUtil.getLong(buf, 1, ByteOrder.LITTLE_ENDIAN), p1)
+      val nativeJoint = SWARUtil.applyPattern(SWARUtil.getLongNative(buf, 0), p0) &
+        SWARUtil.applyPattern(SWARUtil.getLongNative(buf, 1), p1)
+      SWARUtil.getIndex(beJoint, isBigEndian = true) should ===(3)
+      SWARUtil.getIndex(leJoint, isBigEndian = false) should ===(3)
+      SWARUtil.getIndexNative(nativeJoint) should ===(3)
+      SWARUtil.getLastIndex(beJoint, isBigEndian = true) should ===(5)
+      SWARUtil.getLastIndex(leJoint, isBigEndian = false) should ===(5)
+      SWARUtil.getLastIndexNative(nativeJoint) should ===(5)
+    }
   }
 
 }

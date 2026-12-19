@@ -682,120 +682,278 @@ theorem repaired_manager_preserves_all_safety_invariants (trace : List Event) :
 end ManagerTakeOverModel
 
 /- ============================================================================
-   3. EndpointWriter Deferred TookOver, Bounded HandoffTimeout & Flush Model
+   3. EndpointWriter Deferred TookOver, Identify FIFO Barrier & Bounded HandoffTimeout (PR #4501)
    ============================================================================ -/
 namespace EndpointWriterHandoffModel
 
-structure HandoffModelState where
-  writerHandle     : Option Nat
-  pendingTakeOver  : Option Nat
-  managerPending   : Option Nat
-  readerAlive      : Bool
-  timerArmed       : Bool
-  forcedStopIssued : Bool
-  disassociated    : List Nat
-  readerActiveFor  : List Nat
-  bufferedSends    : Nat
-  flushedSends     : Nat
-  droppedSends     : Nat
+inductive WriterPhase where
+  | initializing
+  | writing
+  | handoff
+  | stopped
   deriving DecidableEq, Repr
 
-def initWriter : HandoffModelState :=
-  { writerHandle     := some 1
-    pendingTakeOver  := none
-    managerPending   := none
-    readerAlive      := true
-    timerArmed       := false
-    forcedStopIssued := false
-    disassociated    := []
-    readerActiveFor  := [1]
-    bufferedSends    := 0
-    flushedSends     := 0
-    droppedSends     := 0 }
+structure HandoffModelState where
+  phase                : WriterPhase
+  writerHandle         : Option Nat
+  pendingTakeOver      : Option Nat
+  managerPending       : Option Nat
+  readerAlive          : Bool
+  timerArmed           : Bool
+  barrierPending       : Bool
+  nudgeIssued          : Bool
+  timerResets          : Nat
+  stateActorBacklog    : Nat
+  oldReaderBacklog     : Nat
+  drainedReaderPayloads : Nat
+  lostReaderPayloads   : Nat
+  lostStatePayloads    : Nat
+  disassociated        : List Nat
+  readerActiveFor      : List Nat
+  deriving DecidableEq, Repr
 
+def initWriting (s r : Nat) : HandoffModelState :=
+  { phase                 := .writing
+    writerHandle          := some 1
+    pendingTakeOver       := none
+    managerPending        := none
+    readerAlive           := true
+    timerArmed            := false
+    barrierPending        := false
+    nudgeIssued           := false
+    timerResets           := 0
+    stateActorBacklog     := s
+    oldReaderBacklog      := r
+    drainedReaderPayloads := 0
+    lostReaderPayloads    := 0
+    lostStatePayloads     := 0
+    disassociated         := []
+    readerActiveFor       := [1] }
+
+def initInitializing : HandoffModelState :=
+  { phase                 := .initializing
+    writerHandle          := none
+    pendingTakeOver       := none
+    managerPending        := none
+    readerAlive           := false
+    timerArmed            := false
+    barrierPending        := false
+    nudgeIssued           := false
+    timerResets           := 0
+    stateActorBacklog     := 0
+    oldReaderBacklog      := 0
+    drainedReaderPayloads := 0
+    lostReaderPayloads    := 0
+    lostStatePayloads     := 0
+    disassociated         := []
+    readerActiveFor       := [] }
+
+/-- Buggy pre-fix `HandoffTimeout` called `context.stop(oldReader)`, immediately discarding
+    any queued `oldReaderBacklog` payloads in `oldReader`'s mailbox. -/
+def buggyContextStopTimeout (st : HandoffModelState) : HandoffModelState :=
+  { st with
+    readerAlive        := false
+    timerArmed         := false
+    lostReaderPayloads := st.lostReaderPayloads + st.oldReaderBacklog
+    oldReaderBacklog   := 0 }
+
+/-- Repaired PR #4501 `TakeOver(h)`:
+    - In `initializing` (`reader == None`): disassociates unexpected `h` and stays in `initializing`.
+    - In `writing` (`reader == Some(oldReader)`): disassociates old handle, clears `writerHandle`,
+      records `pendingTakeOver = some h`, arms dedicated `DefaultHandoffTimeout`, enters `handoff`.
+    - In `handoff` (repeated `TakeOver`): disassociates superseded pending handle, updates
+      `pendingTakeOver = some h`, and PRESERVES original `timerArmed` / `barrierPending` / `nudgeIssued`. -/
 def repairedTakeOver (st : HandoffModelState) (h : Nat) : HandoffModelState :=
-  let dis1 := match st.writerHandle with | some old => old :: st.disassociated | none => st.disassociated
-  let dis2 := match st.pendingTakeOver with | some prev => prev :: dis1 | none => dis1
-  if st.readerAlive then
-    { st with
-      writerHandle    := none
-      pendingTakeOver := some h
-      managerPending  := some h
-      timerArmed      := true
-      disassociated   := dis2 }
-  else
-    { st with
-      writerHandle    := some h
-      pendingTakeOver := none
-      managerPending  := none
-      readerAlive     := true
-      timerArmed      := false
-      disassociated   := dis2
-      readerActiveFor := h :: st.readerActiveFor }
+  match st.phase with
+  | .initializing =>
+      { st with disassociated := h :: st.disassociated }
+  | .writing =>
+      let dis1 := match st.writerHandle with | some old => old :: st.disassociated | none => st.disassociated
+      { st with
+        phase           := .handoff
+        writerHandle    := none
+        pendingTakeOver := some h
+        managerPending  := some h
+        timerArmed      := true
+        disassociated   := dis1 }
+  | .handoff =>
+      let dis1 := match st.pendingTakeOver with | some prev => prev :: st.disassociated | none => st.disassociated
+      { st with
+        pendingTakeOver := some h
+        managerPending  := some h
+        disassociated   := dis1 }
+  | .stopped => st
 
+/-- `HandoffTimeout` fires: sends `Identify(HandoffStateActorBarrier)` to `oldHandle.stateActor`
+    and arms `HandoffForceTimeout` (`barrierPending = true`). -/
 def handoffTimeout (st : HandoffModelState) : HandoffModelState :=
-  if st.readerAlive && st.timerArmed then
-    { st with timerArmed := false, forcedStopIssued := true }
+  if st.phase == .handoff && st.readerAlive && st.timerArmed then
+    { st with timerArmed := false, barrierPending := true }
   else st
 
-def oldReaderTerminatedAfterStop (st : HandoffModelState) : HandoffModelState :=
+/-- Responsive `ProtocolStateActor` finishes forwarding all `stateActorBacklog` payloads into
+    `oldReader`'s mailbox before replying to `Identify(HandoffStateActorBarrier)`, at which point
+    `EndpointWriter` enqueues FIFO `Disassociated(Unknown)` at the tail of `oldReader`'s mailbox. -/
+def stateActorBarrierReplies (st : HandoffModelState) : HandoffModelState :=
+  if st.phase == .handoff && st.barrierPending then
+    { st with
+      barrierPending    := false
+      nudgeIssued       := true
+      oldReaderBacklog  := st.oldReaderBacklog + st.stateActorBacklog
+      stateActorBacklog := 0 }
+  else st
+
+/-- Bounded fallback `HandoffForceTimeout`: if `stateActor` is completely unresponsive, nudge
+    `oldReader` directly via FIFO `Disassociated(Unknown)` so handoff completes in bounded time
+    (preserving `oldReaderBacklog`, trading off payloads stuck inside the unresponsive `stateActor`). -/
+def handoffForceTimeout (st : HandoffModelState) : HandoffModelState :=
+  if st.phase == .handoff && st.barrierPending then
+    { st with
+      barrierPending    := false
+      nudgeIssued       := true
+      lostStatePayloads := st.lostStatePayloads + st.stateActorBacklog
+      stateActorBacklog := 0 }
+  else st
+
+/-- Because `Disassociated(Unknown)` is sent to `oldReader`'s FIFO mailbox tail, `oldReader`
+    drains ALL `oldReaderBacklog` payloads before stopping and letting `EndpointWriter` activate `h`. -/
+def oldReaderDrainsAndStops (st : HandoffModelState) : HandoffModelState :=
   match st.pendingTakeOver with
   | some h =>
       { st with
-        writerHandle     := some h
-        pendingTakeOver  := none
-        managerPending   := none
-        readerAlive      := true
-        timerArmed       := false
-        forcedStopIssued := false
-        readerActiveFor  := h :: st.readerActiveFor
-        flushedSends     := st.flushedSends + st.bufferedSends
-        bufferedSends    := 0 }
+        phase                 := .writing
+        writerHandle          := some h
+        pendingTakeOver       := none
+        managerPending        := none
+        readerAlive           := true
+        timerArmed            := false
+        barrierPending        := false
+        nudgeIssued           := false
+        drainedReaderPayloads := st.drainedReaderPayloads + st.oldReaderBacklog
+        oldReaderBacklog      := 0
+        readerActiveFor       := h :: st.readerActiveFor }
   | none => st
 
 def oldReaderCrash (st : HandoffModelState) : HandoffModelState :=
   let dis := match st.writerHandle with | some cur => cur :: st.disassociated | none => st.disassociated
   let rescued := match st.managerPending with | some p => p :: st.readerActiveFor | none => st.readerActiveFor
   { st with
-    writerHandle     := none
-    pendingTakeOver  := none
-    managerPending   := none
-    readerAlive      := false
-    timerArmed       := false
-    forcedStopIssued := false
-    disassociated    := dis
-    readerActiveFor  := rescued }
+    phase           := .stopped
+    writerHandle    := none
+    pendingTakeOver := none
+    managerPending  := none
+    readerAlive     := false
+    timerArmed      := false
+    barrierPending  := false
+    nudgeIssued     := false
+    disassociated   := dis
+    readerActiveFor := rescued }
 
-/-- REPAIR THEOREM 3A: Bounded `HandoffTimeout` (`context.stop(oldReader)`) followed by
-    `Terminated(oldReader)` deterministically activates `h`, clears `pendingTakeOver`, and flushes
-    all `n` buffered messages even when transport never delivers `Disassociated`! -/
-theorem handoff_timeout_completes_takeover_and_flushes (n : Nat) :
-    let s1 := { (repairedTakeOver initWriter 2) with bufferedSends := n }
-    let s2 := handoffTimeout s1
-    let s3 := oldReaderTerminatedAfterStop s2
-    s2.forcedStopIssued = true ∧
-    s3.writerHandle = some 2 ∧
-    2 ∈ s3.readerActiveFor ∧
-    2 ∉ s3.disassociated ∧
-    s3.flushedSends = n ∧
-    s3.bufferedSends = 0 := by
-  dsimp [repairedTakeOver, handoffTimeout, oldReaderTerminatedAfterStop, initWriter]
-  simp
+/-- Repaired PR #4501 `FlushAndStop` during `handoff`: cancels handoff timers, disassociates
+    `pendingTakeOver` with `Shutdown`, and stops immediately. -/
+def flushAndStopInHandoff (st : HandoffModelState) : HandoffModelState :=
+  if st.phase == .handoff then
+    let dis := match st.pendingTakeOver with | some p => p :: st.disassociated | none => st.disassociated
+    { st with
+      phase           := .stopped
+      writerHandle    := none
+      pendingTakeOver := none
+      managerPending  := none
+      readerAlive     := false
+      timerArmed      := false
+      barrierPending  := false
+      nudgeIssued     := false
+      disassociated   := dis }
+  else st
 
-/-- REPAIR THEOREM 3B: If `reader.isEmpty` (`readerAlive = false`), `TakeOver` completes
-    immediately without waiting for a `Terminated` signal that can never arrive! -/
-theorem takeover_with_empty_reader_completes_immediately :
-    let stNoReader := { initWriter with writerHandle := none, readerAlive := false }
-    let stAfter := repairedTakeOver stNoReader 2
-    stAfter.writerHandle = some 2 ∧
-    stAfter.pendingTakeOver = none ∧
-    2 ∈ stAfter.readerActiveFor := by
+/-- DISPROOF 3A: Pre-fix `context.stop(oldReader)` on `HandoffTimeout` loses queued payloads in `oldReader`. -/
+theorem buggy_context_stop_on_timeout_drops_reader_backlog :
+    let s1 := repairedTakeOver (initWriting 0 200) 2
+    let s2 := buggyContextStopTimeout s1
+    s2.lostReaderPayloads = 200 ∧ s2.drainedReaderPayloads = 0 := by
   decide
 
-/-- REPAIR THEOREM 3C: If `oldReader` crashes during `handoff`, replacement handle `2` is never
+/-- REPAIR THEOREM 3B (Responsive `stateActor` + FIFO `Disassociated` backlog preservation):
+    For ANY `s` queued payloads in `ProtocolStateActor` and `r` queued payloads in `oldReader`,
+    `HandoffTimeout` → `Identify` barrier reply → FIFO `Disassociated(Unknown)` drains ALL `r + s`
+    payloads with ZERO loss, activates replacement handle `2`, and never disassociates `2`! -/
+theorem repaired_handoff_timeout_barrier_drains_state_and_reader_backlogs (s r : Nat) :
+    let s1 := repairedTakeOver (initWriting s r) 2
+    let s2 := handoffTimeout s1
+    let s3 := stateActorBarrierReplies s2
+    let s4 := oldReaderDrainsAndStops s3
+    s2.barrierPending = true ∧
+    s3.nudgeIssued = true ∧
+    s4.phase = .writing ∧
+    s4.writerHandle = some 2 ∧
+    2 ∈ s4.readerActiveFor ∧
+    2 ∉ s4.disassociated ∧
+    s4.drainedReaderPayloads = r + s ∧
+    s4.lostReaderPayloads = 0 ∧
+    s4.lostStatePayloads = 0 := by
+  dsimp [repairedTakeOver, handoffTimeout, stateActorBarrierReplies, oldReaderDrainsAndStops, initWriting]
+  simp
+
+/-- REPAIR THEOREM 3C (Unresponsive `stateActor` bounded fallback):
+    If `stateActor` is completely unresponsive, `HandoffForceTimeout` still completes handoff in
+    bounded time, activates replacement handle `2`, and drains ALL `r` payloads already in
+    `oldReader`'s mailbox with ZERO `lostReaderPayloads` (explicitly trading off only `s`). -/
+theorem repaired_handoff_force_timeout_completes_and_drains_reader_backlog (s r : Nat) :
+    let s1 := repairedTakeOver (initWriting s r) 2
+    let s2 := handoffTimeout s1
+    let s3 := handoffForceTimeout s2
+    let s4 := oldReaderDrainsAndStops s3
+    s4.phase = .writing ∧
+    s4.writerHandle = some 2 ∧
+    2 ∈ s4.readerActiveFor ∧
+    s4.drainedReaderPayloads = r ∧
+    s4.lostReaderPayloads = 0 ∧
+    s4.lostStatePayloads = s := by
+  dsimp [repairedTakeOver, handoffTimeout, handoffForceTimeout, oldReaderDrainsAndStops, initWriting]
+  simp
+
+/-- REPAIR THEOREM 3D: `TakeOver` arriving while `initializing` (`reader == None`) disassociates the
+    unexpected handle and stays in `initializing` without disturbing `transport.associate` / `GotUid`. -/
+theorem repaired_takeover_in_initializing_stays_initializing :
+    let s1 := repairedTakeOver initInitializing 2
+    s1.phase = .initializing ∧
+    s1.writerHandle = none ∧
+    s1.pendingTakeOver = none ∧
+    2 ∈ s1.disassociated ∧
+    2 ∉ s1.readerActiveFor := by
+  decide
+
+/-- REPAIR THEOREM 3E: Repeated `TakeOver` during `handoff` disassociates the superseded pending handle
+    and preserves the original handoff timer / barrier state without resetting or re-arming it. -/
+theorem repaired_repeated_takeover_preserves_original_timer :
+    let s1 := repairedTakeOver (initWriting 0 0) 2
+    let s2 := handoffTimeout s1
+    let s3 := repairedTakeOver s2 3
+    s3.phase = .handoff ∧
+    s3.pendingTakeOver = some 3 ∧
+    2 ∈ s3.disassociated ∧
+    3 ∉ s3.disassociated ∧
+    s3.timerArmed = false ∧
+    s3.barrierPending = true ∧
+    s3.timerResets = 0 := by
+  decide
+
+/-- REPAIR THEOREM 3F: `FlushAndStop` during `handoff` cancels timers, disassociates `pendingTakeOver`,
+    and stops immediately. -/
+theorem repaired_flush_and_stop_in_handoff_disassociates_and_stops_immediately :
+    let s1 := repairedTakeOver (initWriting 0 0) 2
+    let s2 := flushAndStopInHandoff s1
+    s2.phase = .stopped ∧
+    s2.pendingTakeOver = none ∧
+    s2.timerArmed = false ∧
+    s2.barrierPending = false ∧
+    2 ∈ s2.disassociated := by
+  decide
+
+/-- REPAIR THEOREM 3G: If `oldReader` crashes during `handoff`, replacement handle `2` is never
     disassociated by `EndpointWriter.postStop` and is rescued by `EndpointManager`! -/
 theorem crash_during_handoff_rescues_replacement_handle :
-    let s1 := repairedTakeOver initWriter 2
+    let s1 := repairedTakeOver (initWriting 0 0) 2
     let s2 := oldReaderCrash s1
     2 ∈ s2.readerActiveFor ∧ 2 ∉ s2.disassociated := by
   decide
@@ -2768,12 +2926,361 @@ theorem repaired_full_async_manager_unbounded_safety (usePassive : Bool) (trace 
   exact hGen trace (initAsync usePassive) (initAsync_valid usePassive)
 
 end AsyncHandoffAndGotUidIsolationModel
+
+/- ============================================================================
+   6. SystemMessage Failed(ro) Preemption, Tokenized StopReading & Atomic Prune
+      (PR #4495 commit 53c930561e adversarial review hardening)
+   ============================================================================ -/
+namespace PreemptionAndTokenHandoffModel
+
+/-- 6.1 Unknown-UID `Quarantine(address, None)` gating order (R1-B2) -/
+inductive SimplePolicy where
+  | none
+  | pass (ep : Nat) (uid : Nat)
+  | gated
+  deriving DecidableEq, Repr
+
+structure UnknownQuarState where
+  policy        : SimplePolicy
+  pendingHandle : Option Nat
+  sentQuarPdu   : Bool
+  deriving DecidableEq, Repr
+
+def buggyUnknownQuar (st : UnknownQuarState) : UnknownQuarState :=
+  -- Buggy order: stopQuarantinedInbound ran first and unregistered ep from policy!
+  let polAfterDrop :=
+    match st.policy, st.pendingHandle with
+    | .pass _ _, some _ => SimplePolicy.none
+    | p, _              => p
+  let polFinal :=
+    match polAfterDrop with
+    | .pass _ _ => SimplePolicy.gated
+    | p         => p
+  { policy := polFinal, pendingHandle := none, sentQuarPdu := false }
+
+def repairedUnknownQuar (st : UnknownQuarState) : UnknownQuarState :=
+  -- Repaired order: markAsFailed gates Pass FIRST, then stopQuarantinedInbound drops pending handle
+  let polFinal :=
+    match st.policy with
+    | .pass _ _ => SimplePolicy.gated
+    | p         => p
+  { policy := polFinal, pendingHandle := none, sentQuarPdu := false }
+
+theorem buggy_unknown_uid_quarantine_unregisters_before_gating :
+    let s0 : UnknownQuarState := { policy := .pass 1 41, pendingHandle := some 41, sentQuarPdu := false }
+    (buggyUnknownQuar s0).policy = .none := by
+  decide
+
+theorem repaired_unknown_uid_quarantine_preserves_gated_policy (ep uid : Nat) :
+    let s0 : UnknownQuarState := { policy := .pass ep uid, pendingHandle := some uid, sentQuarPdu := false }
+    let s1 := repairedUnknownQuar s0
+    s1.policy = .gated ∧ s1.pendingHandle = none ∧ s1.sentQuarPdu = false := by
+  dsimp [repairedUnknownQuar]
+  exact ⟨rfl, rfl, rfl⟩
+
+/-- 6.2 Quarantined `GotUid` preserving healthy different-UID pending handoff (R1-B3) -/
+structure QuarGotUidState where
+  quarantinedUids    : List Nat
+  pendingHandleUid   : Option Nat
+  sentQuarToPending  : Bool
+  rescuedPendingUid  : Option Nat
+  deriving DecidableEq, Repr
+
+def buggyQuarGotUid (st : QuarGotUidState) (_gotUid : Nat) : QuarGotUidState :=
+  -- Buggy: unconditionally sent AssociationHandle.Quarantined to pendingReadHandoffs(ep)
+  { st with pendingHandleUid := none, sentQuarToPending := st.pendingHandleUid.isSome }
+
+def repairedQuarGotUid (st : QuarGotUidState) (gotUid : Nat) : QuarGotUidState :=
+  match st.pendingHandleUid with
+  | some pUid =>
+      if pUid == gotUid || st.quarantinedUids.contains pUid then
+        { st with pendingHandleUid := none, sentQuarToPending := true }
+      else
+        -- Healthy different-UID pending handoff stays in pendingReadHandoffs and is rescued on Terminated
+        { st with pendingHandleUid := none, sentQuarToPending := false, rescuedPendingUid := some pUid }
+  | none => st
+
+theorem buggy_quarantined_gotUid_kills_healthy_pending_handoff :
+    let s0 : QuarGotUidState :=
+      { quarantinedUids := [51], pendingHandleUid := some 52, sentQuarToPending := false, rescuedPendingUid := none }
+    let s1 := buggyQuarGotUid s0 51
+    s1.sentQuarToPending = true ∧ s1.rescuedPendingUid = none := by
+  decide
+
+theorem repaired_quarantined_gotUid_preserves_healthy_pending_handoff :
+    let s0 : QuarGotUidState :=
+      { quarantinedUids := [51], pendingHandleUid := some 52, sentQuarToPending := false, rescuedPendingUid := none }
+    let s1 := repairedQuarGotUid s0 51
+    s1.sentQuarToPending = false ∧ s1.rescuedPendingUid = some 52 := by
+  decide
+
+/-- 6.3 Unified `GotUid` recovery across `Failed(ro)` preemption & `pendingReadHandoffs` (R1-B1, R2-B1, R3-B1) -/
+inductive RecoveryCmd where
+  | none
+  | resumeReading
+  | reconnect
+  deriving DecidableEq, Repr
+
+def buggyGotUidRecovery (hadPending : Bool) : RecoveryCmd :=
+  -- Buggy: ignored failed ro in readOnlyReaderResumptions AND ignored pendingSameUidDispatched
+  if hadPending then .resumeReading else .none
+
+def repairedGotUidRecovery
+    (confirmedUid : Nat)
+    (pendingOpt : Option (Nat × Bool))
+    (failedRoResOpt : Option (Nat × Bool)) : RecoveryCmd :=
+  let hadPending := pendingOpt.isSome
+  let hadRes := failedRoResOpt.isSome
+  if hadPending || hadRes then
+    let pendingDisp := match pendingOpt with | some (u, d) => (u == confirmedUid) && d | none => false
+    let resDisp := match failedRoResOpt with | some (u, d) => (u == confirmedUid) && d | none => false
+    if pendingDisp || resDisp then .reconnect else .resumeReading
+  else .none
+
+theorem buggy_gotUid_after_failed_ro_wedges_reader :
+    buggyGotUidRecovery false = .none := by
+  decide
+
+theorem repaired_gotUid_after_failed_ro_recovers_without_ordering_violation :
+    -- Case 1: Failed(ro) with dispatched=false -> ResumeReading (no wedge)
+    repairedGotUidRecovery 101 none (some (101, false)) = .resumeReading ∧
+    -- Case 2: Failed(ro) with same-UID dispatched=true -> Reconnect (preserves ordering)
+    repairedGotUidRecovery 102 none (some (102, true)) = .reconnect ∧
+    -- Case 3: Failed(ro) with old-UID dispatched=true, cross-UID GotUid(104) -> ResumeReading
+    repairedGotUidRecovery 104 none (some (103, true)) = .resumeReading ∧
+    -- Case 4 (Path A): Terminated(ro1) copied dispatched=true onto pending handle2 before GotUid -> Reconnect
+    repairedGotUidRecovery 105 (some (105, true)) none = .reconnect ∧
+    -- Case 5 (Path B): pending handle2 + failed ro1(dispatched=true) before Terminated(ro1) -> Reconnect
+    repairedGotUidRecovery 106 (some (106, false)) (some (106, true)) = .reconnect := by
+  decide
+
+/-- 6.4 `Failed(ro)` preempting late `TookOver` must not resurrect `ro` or wipe `quarantinedUidToRestore` (R2-B3) -/
+structure LateTookOverState where
+  registeredRo       : Option (Nat × Nat)
+  pendingFromRo      : Option (Nat × Nat)
+  quarUidToRestore   : Option Nat
+  deriving DecidableEq, Repr
+
+def buggyCompleteTakeOver (st : LateTookOverState) (roId uid : Nat) : LateTookOverState :=
+  match st.pendingFromRo with
+  | some (pRo, pUid) =>
+      if pRo == roId && pUid == uid then
+        -- Buggy: unconditionally called registerReadOnlyEndpoint, resurrecting roId and wiping quarUidToRestore
+        { registeredRo := some (roId, uid), pendingFromRo := none, quarUidToRestore := none }
+      else st
+  | none => st
+
+def repairedCompleteTakeOver (st : LateTookOverState) (roId uid : Nat) : LateTookOverState :=
+  match st.pendingFromRo with
+  | some (pRo, pUid) =>
+      if pRo == roId && pUid == uid then
+        if st.registeredRo == some (roId, uid) then
+          { st with pendingFromRo := none }
+        else
+          -- roId was already removed by markAsFailed: clear pendingReadHandoffs only
+          { st with pendingFromRo := none }
+      else st
+  | none => st
+
+theorem buggy_failed_ro_preempting_tookOver_resurrects_and_wipes_quarantine :
+    let s0 : LateTookOverState :=
+      { registeredRo := none, pendingFromRo := some (7, 121), quarUidToRestore := some 120 }
+    let s1 := buggyCompleteTakeOver s0 7 121
+    s1.registeredRo = some (7, 121) ∧ s1.quarUidToRestore = none := by
+  decide
+
+theorem repaired_late_tookOver_after_failed_ro_preserves_quarantine_and_registry (roId uid qUid : Nat) :
+    let s0 : LateTookOverState :=
+      { registeredRo := none, pendingFromRo := some (roId, uid), quarUidToRestore := some qUid }
+    let s1 := repairedCompleteTakeOver s0 roId uid
+    s1.registeredRo = none ∧ s1.pendingFromRo = none ∧ s1.quarUidToRestore = some qUid := by
+  dsimp [repairedCompleteTakeOver]
+  simp
+
+/-- 6.5 Single resumption-owner folding across failed `ro1` -> `ro2` replacement (R2-B2) -/
+structure OwnerEntry where
+  roId       : Nat
+  dispatched : Bool
+  deriving DecidableEq, Repr
+
+def buggyBindNewOwner (owners : List OwnerEntry) (newRo : Nat) (newDisp : Bool) : List OwnerEntry :=
+  { roId := newRo, dispatched := newDisp } :: owners
+
+def repairedFoldAndBindOwner (owners : List OwnerEntry) (newRo : Nat) (newDisp : Bool) : List OwnerEntry :=
+  let anyPriorDisp := owners.any (·.dispatched)
+  [{ roId := newRo, dispatched := newDisp || anyPriorDisp }]
+
+theorem buggy_two_ro_owners_loses_dispatched_flag_and_reorders :
+    let owners1 := buggyBindNewOwner [{ roId := 1, dispatched := true }] 2 false
+    owners1.length = 2 ∧ (owners1.head?.map (·.dispatched) = some false) := by
+  decide
+
+theorem repaired_single_owner_folding_preserves_dispatched_monotone
+    (owners : List OwnerEntry) (newRo : Nat) (newDisp : Bool) :
+    let owners' := repairedFoldAndBindOwner owners newRo newDisp
+    owners'.length = 1 ∧
+    (owners.any (·.dispatched) = true → owners'.any (·.dispatched) = true) := by
+  dsimp [repairedFoldAndBindOwner]
+  refine ⟨rfl, ?_⟩
+  intro h
+  simp [h]
+
+/-- 6.6 Tokenized `StopReadingAckRef` / `PendingReadHandoffStopped` unbounded safety (R4-B1) -/
+structure TokenHandoffState where
+  activeToken        : Option Nat
+  nextToken          : Nat
+  inFlightStaleTokens : List Nat
+  staleAccepted      : Bool
+  deriving DecidableEq, Repr
+
+inductive TokenEvent where
+  | startStopReading
+  | gotUidCancel
+  | deliverStaleAck (t : Nat)
+  | deliverCurrentAck
+  deriving DecidableEq, Repr
+
+def initTokenState : TokenHandoffState :=
+  { activeToken := none, nextToken := 1, inFlightStaleTokens := [], staleAccepted := false }
+
+def stepToken (st : TokenHandoffState) (ev : TokenEvent) : TokenHandoffState :=
+  match ev with
+  | .startStopReading =>
+      let stale' := match st.activeToken with | some old => old :: st.inFlightStaleTokens | none => st.inFlightStaleTokens
+      { activeToken         := some st.nextToken
+        nextToken           := st.nextToken + 1
+        inFlightStaleTokens := stale'
+        staleAccepted       := st.staleAccepted }
+  | .gotUidCancel =>
+      let stale' := match st.activeToken with | some old => old :: st.inFlightStaleTokens | none => st.inFlightStaleTokens
+      { st with activeToken := none, inFlightStaleTokens := stale' }
+  | .deliverStaleAck t =>
+      if t ∈ st.inFlightStaleTokens then
+        let matched := (st.activeToken == some t)
+        { st with
+          inFlightStaleTokens := st.inFlightStaleTokens.filter (· != t)
+          staleAccepted       := st.staleAccepted || matched }
+      else st
+  | .deliverCurrentAck =>
+      { st with activeToken := none }
+
+def ValidTokenState (st : TokenHandoffState) : Prop :=
+  st.staleAccepted = false ∧
+  (∀ t, st.activeToken = some t → t < st.nextToken) ∧
+  (∀ t, t ∈ st.inFlightStaleTokens → t < st.nextToken) ∧
+  (∀ t, st.activeToken = some t → t ∉ st.inFlightStaleTokens)
+
+theorem stepToken_preserves_valid (st : TokenHandoffState) (ev : TokenEvent) (hv : ValidTokenState st) :
+    ValidTokenState (stepToken st ev) := by
+  rcases hv with ⟨hNoStale, hActLt, hStaleLt, hDisj⟩
+  cases ev with
+  | startStopReading =>
+      dsimp [stepToken, ValidTokenState]
+      refine ⟨hNoStale, ?_, ?_, ?_⟩
+      · intro t ht; injection ht with hEq; subst hEq; omega
+      · intro t ht
+        cases hA : st.activeToken with
+        | none =>
+            simp [hA] at ht
+            have := hStaleLt t ht; omega
+        | some old =>
+            simp [hA] at ht
+            rcases ht with rfl | ht'
+            · have := hActLt t hA; omega
+            · have := hStaleLt t ht'; omega
+      · intro t ht hMem
+        injection ht with hEq; subst hEq
+        cases hA : st.activeToken with
+        | none =>
+            simp [hA] at hMem
+            have := hStaleLt st.nextToken hMem; omega
+        | some old =>
+            simp [hA] at hMem
+            rcases hMem with hEq2 | hMem'
+            · have := hActLt old hA; omega
+            · have := hStaleLt st.nextToken hMem'; omega
+  | gotUidCancel =>
+      dsimp [stepToken, ValidTokenState]
+      refine ⟨hNoStale, by intro t ht; contradiction, ?_, by intro t ht; contradiction⟩
+      intro t ht
+      cases hA : st.activeToken with
+      | none => simp [hA] at ht; exact hStaleLt t ht
+      | some old =>
+          simp [hA] at ht
+          rcases ht with rfl | ht'
+          · exact hActLt t hA
+          · exact hStaleLt t ht'
+  | deliverStaleAck t0 =>
+      dsimp [stepToken, ValidTokenState]
+      by_cases hMem : t0 ∈ st.inFlightStaleTokens
+      · simp only [hMem, ↓reduceIte]
+        have hNotMatch : (st.activeToken == some t0) = false := by
+          cases hA : st.activeToken with
+          | none => rfl
+          | some a =>
+              by_cases hEq : a = t0
+              · subst hEq; exact False.elim (hDisj a hA hMem)
+              · simp [hEq]
+        refine ⟨by simp [hNoStale, hNotMatch], hActLt, ?_, ?_⟩
+        · intro t ht
+          have ht' : t ∈ st.inFlightStaleTokens := (List.mem_filter.mp ht).1
+          exact hStaleLt t ht'
+        · intro t hAt hIn
+          exact hDisj t hAt (List.mem_filter.mp hIn).1
+      · simp only [hMem, ↓reduceIte]
+        exact ⟨hNoStale, hActLt, hStaleLt, hDisj⟩
+  | deliverCurrentAck =>
+      dsimp [stepToken, ValidTokenState]
+      exact ⟨hNoStale, by intro t ht; contradiction, hStaleLt, by intro t ht; contradiction⟩
+
+/-- UNBOUNDED THEOREM 6F: Across ANY arbitrarily long trace of `StopReading` starts, `GotUid`
+    cancellations, stale `StoppedReading` deliveries, and current ack deliveries, a stale
+    `StoppedReading` token NEVER matches the active handoff token (`staleAccepted = false`)! -/
+theorem repaired_tokenized_stopReading_unbounded_trace_safety (trace : List TokenEvent) :
+    ValidTokenState (trace.foldl stepToken initTokenState) := by
+  have hGen : ∀ (evs : List TokenEvent) (s : TokenHandoffState),
+      ValidTokenState s → ValidTokenState (evs.foldl stepToken s) := by
+    intro evs
+    induction evs with
+    | nil => intro s hs; exact hs
+    | cons e es ih =>
+        intro s hs
+        exact ih (stepToken s e) (stepToken_preserves_valid s e hs)
+  exact hGen trace initTokenState
+    ⟨rfl, by intro t ht; contradiction, by intro t ht; contradiction, by intro t ht; contradiction⟩
+
+/-- 6.7 Atomic single-timestamp `prune()` fallback on `addressToQuarantinedUid` (R1-N1, R4-S3) -/
+def atomicPruneQuarantinedUid
+    (now : Nat)
+    (current : Option (Nat × Nat))
+    (allExplicit : List (Nat × Nat)) : Option (Nat × Nat) :=
+  let active := allExplicit.filter (fun p => p.2 > now)
+  match current with
+  | none => none
+  | some (u, d) =>
+      if d > now then some (u, d)
+      else active.head?
+
+theorem repaired_atomic_prune_falls_back_to_active_quarantined_uid :
+    -- Expired head (41, deadline=5) at now=10 falls back to active explicit quarantine (42, deadline=100)
+    atomicPruneQuarantinedUid 10 (some (41, 5)) [(42, 100), (41, 5)] = some (42, 100) ∧
+    -- Cleared probe-restore marker (`none`) is NEVER resurrected by prune
+    atomicPruneQuarantinedUid 10 none [(42, 100)] = none := by
+  decide
+
+end PreemptionAndTokenHandoffModel
 end PekkoIssue4494Verification
 
 #print axioms PekkoIssue4494Verification.RegistryLateTerminatedModel.repaired_late_terminated_preserves_replacement_writable
 #print axioms PekkoIssue4494Verification.RegistryLateTerminatedModel.repaired_late_terminated_preserves_replacement_ro
 #print axioms PekkoIssue4494Verification.ManagerTakeOverModel.repaired_manager_preserves_all_safety_invariants
-#print axioms PekkoIssue4494Verification.EndpointWriterHandoffModel.handoff_timeout_completes_takeover_and_flushes
+#print axioms PekkoIssue4494Verification.EndpointWriterHandoffModel.buggy_context_stop_on_timeout_drops_reader_backlog
+#print axioms PekkoIssue4494Verification.EndpointWriterHandoffModel.repaired_handoff_timeout_barrier_drains_state_and_reader_backlogs
+#print axioms PekkoIssue4494Verification.EndpointWriterHandoffModel.repaired_handoff_force_timeout_completes_and_drains_reader_backlog
+#print axioms PekkoIssue4494Verification.EndpointWriterHandoffModel.repaired_takeover_in_initializing_stays_initializing
+#print axioms PekkoIssue4494Verification.EndpointWriterHandoffModel.repaired_repeated_takeover_preserves_original_timer
+#print axioms PekkoIssue4494Verification.EndpointWriterHandoffModel.repaired_flush_and_stop_in_handoff_disassociates_and_stops_immediately
+#print axioms PekkoIssue4494Verification.EndpointWriterHandoffModel.crash_during_handoff_rescues_replacement_handle
 
 #print axioms PekkoIssue4494Verification.MultiUidRegistryAndProbeRestoreModel.single_slot_refuseUid_overwrites_active_quarantine
 #print axioms PekkoIssue4494Verification.MultiUidRegistryAndProbeRestoreModel.buggy_keepQuarantinedOr_on_ro_failure_orphans_live_probe
@@ -2784,3 +3291,10 @@ end PekkoIssue4494Verification
 #print axioms PekkoIssue4494Verification.AsyncHandoffAndGotUidIsolationModel.buggy_ro_supervisor_failure_pending_handoff_revives_stale_uid
 #print axioms PekkoIssue4494Verification.AsyncHandoffAndGotUidIsolationModel.buggy_resumeReadingIfNeeded_drops_resumable_token_wedge
 #print axioms PekkoIssue4494Verification.AsyncHandoffAndGotUidIsolationModel.repaired_full_async_manager_unbounded_safety
+#print axioms PekkoIssue4494Verification.PreemptionAndTokenHandoffModel.repaired_unknown_uid_quarantine_preserves_gated_policy
+#print axioms PekkoIssue4494Verification.PreemptionAndTokenHandoffModel.repaired_quarantined_gotUid_preserves_healthy_pending_handoff
+#print axioms PekkoIssue4494Verification.PreemptionAndTokenHandoffModel.repaired_gotUid_after_failed_ro_recovers_without_ordering_violation
+#print axioms PekkoIssue4494Verification.PreemptionAndTokenHandoffModel.repaired_late_tookOver_after_failed_ro_preserves_quarantine_and_registry
+#print axioms PekkoIssue4494Verification.PreemptionAndTokenHandoffModel.repaired_single_owner_folding_preserves_dispatched_monotone
+#print axioms PekkoIssue4494Verification.PreemptionAndTokenHandoffModel.repaired_tokenized_stopReading_unbounded_trace_safety
+#print axioms PekkoIssue4494Verification.PreemptionAndTokenHandoffModel.repaired_atomic_prune_falls_back_to_active_quarantined_uid

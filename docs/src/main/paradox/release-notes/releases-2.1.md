@@ -184,6 +184,7 @@ release. Changes that only affect tests, documentation or the build are not list
 * Cluster Sharding: an entity that is passivated explicitly is removed from the automatic passivation strategy right away, so that a strategy with an active entity limit no longer counts it as active. The passivation stop timers are cancelled when the shard is handed off ([PR4517](https://github.com/apache/pekko/pull/4517))
 * Cluster: the `cluster-leave` phase of Coordinated Shutdown now completes when the node is downed instead of leaving, when the node is not a member of the cluster, and when the cluster is shut down before the node is removed. Before, the phase waited for its timeout in these cases. A `Leave` that was dropped because the node had not joined yet is now sent again ([#4492](https://github.com/apache/pekko/issues/4492), [PR4533](https://github.com/apache/pekko/pull/4533))
 * Cluster: a node that joins the cluster just before the `cluster-exiting` phase of Coordinated Shutdown now waits for its `Exiting` status. Before, the node could be shut down while `Up` or `Leaving`, and `MemberRemoved` reported that previous status ([#4492](https://github.com/apache/pekko/issues/4492), [PR4534](https://github.com/apache/pekko/pull/4534))
+* Cluster: do not leak the cluster JMX MBean or `ClusterReadView` actor when startup fails or races with `shutdown`, and do not unregister another cluster's JMX MBean when `pekko.cluster.jmx.multi-mbeans-in-same-jvm = off` ([#4437](https://github.com/apache/pekko/issues/4437))
 
 #### Persistence
 

@@ -21,6 +21,7 @@ import scala.concurrent.duration._
 
 import org.apache.pekko
 import pekko.actor.Actor
+import pekko.actor.ActorSystem
 import pekko.actor.Address
 import pekko.actor.Props
 import pekko.cluster.Cluster
@@ -50,8 +51,11 @@ import com.typesafe.config.ConfigFactory
 class ReplicatorPruningDeltaSpec
     extends PekkoSpec(ConfigFactory.parseString("""
       pekko.actor.provider = cluster
+      pekko.remote.classic.netty.tcp.port = 0
+      pekko.remote.classic.netty.tcp.hostname = 127.0.0.1
       pekko.remote.artery.canonical.port = 0
       pekko.remote.artery.canonical.hostname = 127.0.0.1
+      pekko.cluster.jmx.multi-mbeans-in-same-jvm = on
       pekko.cluster.roles = [replica]
       pekko.cluster.distributed-data.gossip-interval = 100s
       pekko.cluster.distributed-data.pruning-interval = 100s
@@ -64,9 +68,57 @@ class ReplicatorPruningDeltaSpec
     awaitAssert(cluster.selfMember.status shouldEqual MemberStatus.Up)
   }
 
+  private var peerSystem: Option[ActorSystem] = None
+
+  // a second node, started and joined when a test first needs it
+  private def peer: ActorSystem =
+    peerSystem.getOrElse {
+      val sys = ActorSystem(system.name, system.settings.config)
+      peerSystem = Some(sys)
+      Cluster(sys).join(cluster.selfAddress)
+      awaitAssert {
+        Cluster(sys).selfMember.status shouldEqual MemberStatus.Up
+        cluster.state.members.count(_.status == MemberStatus.Up) should ===(2)
+      }
+      sys
+    }
+
+  private def peerCluster: Cluster = Cluster(peer)
+
+  override protected def beforeTermination(): Unit =
+    peerSystem.foreach(shutdown(_))
+
+  private def startNamedReplicator(
+      sys: ActorSystem,
+      name: String,
+      markerTtl: FiniteDuration = 1.hour): (pekko.actor.ActorRef, TestProbe) = {
+    // both nodes must be members before a replicator is started on either of them
+    peerCluster.selfMember.status shouldEqual MemberStatus.Up
+    val p = TestProbe()(sys)
+    val s = ReplicatorSettings(sys)
+      .withRole("replica")
+      .withGossipInterval(100.seconds)
+      .withPruning(100.seconds, 0.millis)
+      .withPruningMarkerTimeToLive(markerTtl, markerTtl)
+    val r = sys.actorOf(Replicator.props(s), name)
+    p.send(r, Internal.TestFullStateGossip(enabled = false))
+    awaitAssert {
+      p.send(r, Replicator.GetReplicaCount)
+      p.expectMsg(Replicator.ReplicaCount(2))
+    }
+    (r, p)
+  }
+
+  private def stopNamedReplicator(sys: ActorSystem, ref: pekko.actor.ActorRef): Unit = {
+    val term = TestProbe()(sys)
+    term.watch(ref)
+    sys.stop(ref)
+    term.expectTerminated(ref)
+  }
+
   private def memberOn(port: Int): Member =
     Member(
-      UniqueAddress(Address("pekko", system.name, "127.0.0.1", port), port.toLong),
+      UniqueAddress(Address(cluster.selfAddress.protocol, system.name, "127.0.0.1", port), port.toLong),
       Set("replica", ClusterSettings.DcRolePrefix + cluster.settings.SelfDataCenter),
       Version.Zero).copy(MemberStatus.Up)
 
@@ -411,6 +463,155 @@ class ReplicatorPruningDeltaSpec
         term.watch(replicator)
         system.stop(replicator)
         term.expectTerminated(replicator)
+      }
+    }
+
+    "send the full state instead of a GCounter delta for WriteAll while a PruningPerformed marker is active" in {
+      val (repC, probeC) = startNamedReplicator(system, "ddata-noncausal-gcounter")
+      val (repB, probeB) = startNamedReplicator(peer, "ddata-noncausal-gcounter")
+      try {
+        val removedR = memberOn(21021)
+        val ownerA = memberOn(21022)
+        val uaC = cluster.selfUniqueAddress
+        val uaB = peerCluster.selfUniqueAddress
+        val gKey = GCounterKey("noncausal-gcounter-writeall")
+        val obsoleteFuture = System.currentTimeMillis() + 3600 * 1000
+        val pruningMap = Map[UniqueAddress, PruningState](removedR.uniqueAddress -> PruningPerformed(obsoleteFuture))
+
+        val unprunedG = GCounter.empty.increment(removedR.uniqueAddress, 10).resetDelta
+        probeB.send(repB, Internal.Write(gKey.id, DataEnvelope(unprunedG), Some(uaB)))
+        probeB.expectMsg(Internal.WriteAck)
+
+        val subB = TestProbe()(peer)
+        repB.tell(Replicator.Subscribe(gKey, subB.ref), subB.ref)
+        repB ! Replicator.FlushChanges
+        subB.expectMsgType[Replicator.Changed[GCounter]].get(gKey).value should ===(BigInt(10))
+
+        val prunedOnC = unprunedG.prune(removedR.uniqueAddress, ownerA.uniqueAddress).resetDelta
+        probeC.send(repC, Internal.Write(gKey.id, DataEnvelope(prunedOnC, pruningMap), Some(uaC)))
+        probeC.expectMsg(Internal.WriteAck)
+
+        probeC.send(
+          repC,
+          Replicator.Update(gKey, GCounter.empty, Replicator.WriteAll(3.seconds))(_.increment(uaC, 1)))
+        probeC.expectMsg(Replicator.UpdateSuccess(gKey, None))
+
+        repB ! Replicator.FlushChanges
+        val changedG = subB.expectMsgType[Replicator.Changed[GCounter]].get(gKey)
+        changedG.value should ===(BigInt(11))
+        changedG.modifiedByNodes should ===(Set(ownerA.uniqueAddress, uaC))
+      } finally {
+        stopNamedReplicator(system, repC)
+        stopNamedReplicator(peer, repB)
+      }
+    }
+
+    "send the full state instead of a PNCounter delta on DeltaPropagationTick while a PruningPerformed marker is active" in {
+      val (rep1, probe1) = startNamedReplicator(system, "ddata-noncausal-pncounter")
+      val (rep2, probe2) = startNamedReplicator(peer, "ddata-noncausal-pncounter")
+      try {
+        val isSys1Leader = cluster.state.leader.contains(cluster.selfAddress)
+        val (leaderRep, leaderProbe, leaderUA, peerRep, peerProbe, peerUA) =
+          if (isSys1Leader) (rep1, probe1, cluster.selfUniqueAddress, rep2, probe2, peerCluster.selfUniqueAddress)
+          else (rep2, probe2, peerCluster.selfUniqueAddress, rep1, probe1, cluster.selfUniqueAddress)
+
+        val removedR = memberOn(21023)
+        val pnKey = PNCounterKey("noncausal-2node-pncounter")
+        val seedPn = PNCounter.empty.increment(removedR.uniqueAddress, 10).resetDelta
+        val initEnv = DataEnvelope(
+          seedPn,
+          pruning = Map(
+            removedR.uniqueAddress -> PruningInitialized(leaderUA, Set(leaderUA.address, peerUA.address))))
+
+        leaderProbe.send(leaderRep, Internal.Write(pnKey.id, initEnv, Some(leaderUA)))
+        leaderProbe.expectMsg(Internal.WriteAck)
+        peerProbe.send(peerRep, Internal.Write(pnKey.id, initEnv, Some(peerUA)))
+        peerProbe.expectMsg(Internal.WriteAck)
+
+        leaderProbe.send(leaderRep, MemberRemoved(removedR.copy(MemberStatus.Removed), MemberStatus.Exiting))
+        leaderProbe.send(leaderRep, Internal.RemovedNodePruningTick)
+
+        leaderProbe.send(
+          leaderRep,
+          Replicator.Update(pnKey, PNCounter.empty, Replicator.WriteLocal)(_.decrement(leaderUA, 1)))
+        leaderProbe.expectMsg(Replicator.UpdateSuccess(pnKey, None))
+        leaderProbe.send(leaderRep, Internal.DeltaPropagationTick)
+
+        leaderProbe.send(
+          leaderRep,
+          Replicator.Update(pnKey, PNCounter.empty, Replicator.WriteLocal)(_.decrement(leaderUA, 1)))
+        leaderProbe.expectMsg(Replicator.UpdateSuccess(pnKey, None))
+        leaderProbe.send(leaderRep, Internal.DeltaPropagationTick)
+
+        awaitAssert {
+          peerProbe.send(peerRep, Replicator.Get(pnKey, Replicator.ReadLocal))
+          val pnOnPeer = peerProbe.expectMsgType[Replicator.GetSuccess[PNCounter]].get(pnKey)
+          pnOnPeer.value should ===(BigInt(8))
+          pnOnPeer.modifiedByNodes should ===(Set(leaderUA))
+        }
+      } finally {
+        stopNamedReplicator(system, rep1)
+        stopNamedReplicator(peer, rep2)
+      }
+    }
+
+    "clean the delta of a local Update before the PruningPerformed marker expires" in {
+      val (rep3, probe3) = startNamedReplicator(system, "ddata-update-delta-clean", markerTtl = 150.millis)
+      val (rep4, probe4) = startNamedReplicator(peer, "ddata-update-delta-clean", markerTtl = 150.millis)
+      try {
+        val isSys1Leader = cluster.state.leader.contains(cluster.selfAddress)
+        val (leaderRep, leaderProbe, leaderUA, peerRep, peerProbe, peerUA) =
+          if (isSys1Leader) (rep3, probe3, cluster.selfUniqueAddress, rep4, probe4, peerCluster.selfUniqueAddress)
+          else (rep4, probe4, peerCluster.selfUniqueAddress, rep3, probe3, cluster.selfUniqueAddress)
+
+        val removedR = memberOn(21024)
+        val pmKey = PNCounterMapKey[String]("update-delta-cleaned-before-expiry")
+        val staleSnapshot = PNCounterMap.empty[String].increment(removedR.uniqueAddress, "k", 10).resetDelta
+        val initEnv = DataEnvelope(
+          staleSnapshot,
+          pruning = Map(
+            removedR.uniqueAddress -> PruningInitialized(leaderUA, Set(leaderUA.address, peerUA.address))))
+
+        leaderProbe.send(leaderRep, Internal.Write(pmKey.id, initEnv, Some(leaderUA)))
+        leaderProbe.expectMsg(Internal.WriteAck)
+
+        leaderProbe.send(leaderRep, MemberRemoved(removedR.copy(MemberStatus.Removed), MemberStatus.Exiting))
+        leaderProbe.send(leaderRep, Internal.RemovedNodePruningTick)
+        leaderProbe.send(leaderRep, Internal.DeltaPropagationTick)
+
+        leaderProbe.send(leaderRep, Internal.Read(pmKey.id, Some(leaderUA)))
+        val prunedEnv = leaderProbe.expectMsgType[Internal.ReadResult].envelope.get
+        peerProbe.send(peerRep, Internal.Write(pmKey.id, prunedEnv, Some(leaderUA)))
+        peerProbe.expectMsg(Internal.WriteAck)
+
+        leaderProbe.send(
+          leaderRep,
+          Replicator.Update(pmKey, PNCounterMap.empty[String], Replicator.WriteLocal)(_ =>
+            staleSnapshot.increment(leaderUA, "k", 15)))
+        leaderProbe.expectMsg(Replicator.UpdateSuccess(pmKey, None))
+
+        // Wait until marker TTL elapses and deleteObsoletePruningPerformed drops the marker on both replicas
+        awaitAssert {
+          leaderProbe.send(leaderRep, Internal.RemovedNodePruningTick)
+          peerProbe.send(peerRep, Internal.RemovedNodePruningTick)
+          leaderProbe.send(leaderRep, Internal.Read(pmKey.id, Some(leaderUA)))
+          leaderProbe.expectMsgType[Internal.ReadResult].envelope.get.pruning should ===(
+            Map.empty[UniqueAddress, PruningState])
+          peerProbe.send(peerRep, Internal.Read(pmKey.id, Some(peerUA)))
+          peerProbe.expectMsgType[Internal.ReadResult].envelope.get.pruning should ===(
+            Map.empty[UniqueAddress, PruningState])
+        }
+
+        leaderProbe.send(leaderRep, Internal.DeltaPropagationTick)
+        awaitAssert {
+          peerProbe.send(peerRep, Replicator.Get(pmKey, Replicator.ReadLocal))
+          val mapOnPeer = peerProbe.expectMsgType[Replicator.GetSuccess[PNCounterMap[String]]].get(pmKey)
+          mapOnPeer.get("k") should ===(Some(BigInt(15)))
+          mapOnPeer.modifiedByNodes should ===(Set(leaderUA))
+        }
+      } finally {
+        stopNamedReplicator(system, rep3)
+        stopNamedReplicator(peer, rep4)
       }
     }
   }

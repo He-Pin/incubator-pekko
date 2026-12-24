@@ -49,7 +49,7 @@ object Dependencies {
 
   val reactiveStreamsVersion = "1.0.4"
 
-  val zstdJniVersion = "1.6.0-2"
+  val zstdJniVersion = "1.6.0-3"
 
   // for the ML-KEM key exchange examples in the docs, which run as tests
   val bouncyCastleVersion = "1.87"
@@ -84,7 +84,7 @@ object Dependencies {
     // reactive streams
     val reactiveStreams = "org.reactivestreams" % "reactive-streams" % reactiveStreamsVersion
 
-    val lmdb = "org.lmdbjava" % "lmdbjava" % "0.9.4"
+    val lmdb = "org.lmdbjava" % "lmdbjava" % "0.10.0"
 
     val junit = "junit" % "junit" % junitVersion
     val junit6 = "org.junit.jupiter" % "junit-jupiter-engine" % junit6Version
@@ -421,7 +421,10 @@ object Dependencies {
     TestDependencies.scalatestScalaCheck,
     TestDependencies.junit,
     TestDependencies.commonsIo,
-    TestDependencies.jimfs)
+    TestDependencies.jimfs,
+    // for the TLS tests with the SSLEngine of Bouncy Castle
+    Docs.bcprov,
+    Docs.bctls)
 
   lazy val streamTestsTck = l ++= Seq(
     TestDependencies.scalatest,

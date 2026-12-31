@@ -98,14 +98,18 @@ class TestLease(settings: LeaseSettings, system: ExtendedActorSystem) extends Le
   def getCurrentCallback(): Option[Throwable] => Unit = currentCallBack.get()
 
   override def acquire(): Future[Boolean] = {
-    log.info("acquire, current response " + nextAcquireResult)
+    // Read the result before telling the probe, a test may set the next one as soon as it has received the request.
+    val result = nextAcquireResult.get()
+    log.info("acquire, current response " + result)
     probe.ref ! AcquireReq(settings.ownerName)
-    nextAcquireResult.get()
+    result
   }
 
   override def release(): Future[Boolean] = {
+    // As in acquire, but evaluate the result after telling the probe because it may throw.
+    val result = nextReleaseResult.getAndSet(() => Future.successful(true))
     probe.ref ! ReleaseReq(settings.ownerName)
-    nextReleaseResult.getAndSet(() => Future.successful(true))()
+    result()
   }
 
   override def checkLease(): Boolean = nextCheckLeaseResult.get
